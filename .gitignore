@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.sqlite3
+
+# Jupyter / notebooks
+.ipynb_checkpoints/
+
+# Virtual environments
+.venv/
+env/
+venv/
+*.egg-info/
+.eggs/
+
+# Data files (keep these local if large)
+*.csv
+*.parquet
+*.xlsx
+
+# Mac
+.DS_Store
