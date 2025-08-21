@@ -9,98 +9,108 @@ import logging
 from ..config import SEED
 from ..utils.clean import clean_features
 
-# Set up logging
-logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
+logging.basicConfig(level=logging.DEBUG, format="%(asctime)s - %(levelname)s - %(message)s")
 
-def run_xgboost(train_df: pd.DataFrame, test_df: pd.DataFrame, features: list[str], target: str):
-    """Train an XGBoost model with hyperparameter tuning and robust safeguards."""
+def run_xgboost(train_X: pd.DataFrame, test_X: pd.DataFrame,
+                y_train: pd.Series, y_test: pd.Series,
+                features: list[str], target: str):
+    """Train an XGBoost model with robust error handling, avoiding feature name mismatch."""
+    metadata = {}
 
-    # Validate inputs
-    if not isinstance(train_df, pd.DataFrame) or not isinstance(test_df, pd.DataFrame):
-        logging.error(f"Invalid input types: train_df={type(train_df)}, test_df={type(test_df)}")
-        raise ValueError("train_df and test_df must be pandas DataFrames")
-    if target not in train_df.columns or target not in test_df.columns:
-        logging.error(f"Target {target} not found in train_df or test_df")
-        raise ValueError(f"Target {target} not found in train_df or test_df")
+    # ----------------- VALIDATION -----------------
+    if not isinstance(train_X, pd.DataFrame) or not isinstance(test_X, pd.DataFrame):
+        raise ValueError("train_X and test_X must be pandas DataFrames")
+    if not isinstance(y_train, pd.Series) or not isinstance(y_test, pd.Series):
+        raise ValueError("y_train and y_test must be pandas Series")
+    if y_train.name != target or y_test.name != target:
+        raise ValueError(f"y_train/y_test name does not match target: {target}")
     if not features:
-        logging.error(f"No features provided for XGBoost for target {target}")
-        raise ValueError(f"No features provided for XGBoost for target '{target}'.")
+        raise ValueError(f"No features provided for target '{target}'")
 
-    # Ensure indices are sorted
-    train_df = train_df.copy().reindex(index=train_df.index.sort_values())
-    test_df = test_df.copy().reindex(index=test_df.index.sort_values())
-
-    # Filter feature names
-    good_features = clean_features(train_df, features)
+    # ----------------- FEATURE CLEANING -----------------
+    good_features = clean_features(train_X, features)
     if not good_features:
-        logging.error(f"No valid features after cleaning for target {target}")
-        raise ValueError(f"No valid features for XGBoost for target '{target}'.")
+        logging.warning(f"No valid features left after cleaning for {target}")
+        mean_value = float(y_train.mean()) if np.isfinite(y_train.mean()) else 0.0
+        metadata = {"used_features": [], "note": "no valid features"}
+        return None, pd.Series(np.full(len(test_X), mean_value), index=test_X.index), metadata
 
-    # Validate features
-    missing_features = [f for f in good_features if f not in train_df.columns or f not in test_df.columns]
-    if missing_features:
-        logging.error(f"Features missing in train_df or test_df: {missing_features}")
-        raise ValueError(f"Features {missing_features} not found in train_df or test_df")
+    missing = [f for f in good_features if f not in train_X.columns or f not in test_X.columns]
+    if missing:
+        logging.warning(f"Features missing for {target}: {missing}")
+        good_features = [f for f in good_features if f not in missing]
 
-    # Prepare train/test
+    # ----------------- IMPUTATION -----------------
     try:
-        imputer = SimpleImputer(strategy='mean')
-        X_train = pd.DataFrame(imputer.fit_transform(train_df[good_features]), columns=good_features, index=train_df.index)
-        y_train = pd.Series(imputer.fit_transform(train_df[[target]]).flatten(), index=train_df.index, name=target)
-        X_test = pd.DataFrame(imputer.transform(test_df[good_features]), columns=good_features, index=test_df.index)
-        logging.debug(f"X_train shape: {X_train.shape}, y_train shape: {y_train.shape}, X_test shape: {X_test.shape}")
+        imputer = SimpleImputer(strategy="mean")
+        X_train_clean = imputer.fit_transform(train_X[good_features])
+        X_test_clean = imputer.transform(test_X[good_features])
+        y_train_clean = imputer.fit_transform(y_train.to_frame()).ravel()
     except Exception as e:
-        logging.error(f"Data preparation failed for {target}: {e}")
+        logging.error(f"Imputation failed for {target}: {e}")
         mean_value = float(y_train.mean()) if np.isfinite(y_train.mean()) else 0.0
-        return None, pd.Series(np.full(len(test_df), mean_value), index=test_df.index)
+        metadata = {"used_features": good_features, "note": "imputation_failed"}
+        return None, pd.Series(np.full(len(test_X), mean_value), index=test_X.index), metadata
 
-    # Skip if training data is too small
-    if len(X_train) < 5 or y_train.isna().all():
-        logging.warning(f"Training set too small or all NaN for {target} ({len(X_train)} rows)")
-        mean_value = float(y_train.mean()) if np.isfinite(y_train.mean()) else 0.0
-        return None, pd.Series(np.full(len(test_df), mean_value), index=test_df.index)
+    # ----------------- SANITY CHECKS -----------------
+    if len(X_train_clean) < 10 or np.all(np.isnan(y_train_clean)) or np.any(pd.DataFrame(X_train_clean).nunique().le(1)):
+        logging.warning(f"Training data too small, invalid, or constant features for {target}")
+        mean_value = float(np.nanmean(y_train_clean)) if np.isfinite(np.nanmean(y_train_clean)) else 0.0
+        metadata = {"used_features": good_features, "note": "insufficient_training_data_or_constant_features"}
+        return None, pd.Series(np.full(len(test_X), mean_value), index=test_X.index), metadata
 
-    # Hyperparameter grid
+    # ----------------- MODEL TRAINING -----------------
     params = {
-        'n_estimators': [150, 300],
-        'max_depth': [3, 5, 7],
-        'learning_rate': [0.1, 0.05],
-        'subsample': [0.8, 1.0],
-        'colsample_bytree': [0.8, 1.0],
-        'reg_lambda': [1.0, 2.0],
+        "n_estimators": [10, 50],
+        "max_depth": [2, 3, 4],
+        "learning_rate": [0.3, 0.5],
+        "subsample": [0.5, 0.7],
+        "colsample_bytree": [0.5, 0.7],
+        "reg_lambda": [1.0, 2.0],
     }
 
-    # Train model with GridSearchCV
+    best_model = None
     try:
-        model = XGBRegressor(random_state=SEED, objective='reg:squarederror')
-        grid = GridSearchCV(model, params, scoring='r2', cv=min(3, len(X_train)), n_jobs=-1)
-        grid.fit(X_train, y_train)
+        model = XGBRegressor(random_state=SEED, objective="reg:squarederror")
+        grid = GridSearchCV(model, params, scoring="r2", cv=min(3, len(X_train_clean)), n_jobs=-1, error_score="raise")
+        grid.fit(X_train_clean, y_train_clean)
         best_model = grid.best_estimator_
+        metadata = {"used_features": good_features, "best_params": grid.best_params_}
         logging.debug(f"Best XGBoost parameters for {target}: {grid.best_params_}")
     except Exception as e:
         logging.error(f"GridSearchCV failed for {target}: {e}")
-        mean_value = float(y_train.mean()) if np.isfinite(y_train.mean()) else 0.0
-        return None, pd.Series(np.full(len(test_df), mean_value), index=test_df.index)
+        try:
+            best_model = XGBRegressor(
+                n_estimators=200, max_depth=3, learning_rate=0.1,
+                subsample=0.8, colsample_bytree=0.8,
+                random_state=SEED, objective="reg:squarederror"
+            )
+            best_model.fit(X_train_clean, y_train_clean)
+            metadata = {"used_features": good_features, "note": "fallback_model_used"}
+            logging.warning(f"Fallback XGBoost model used for {target}")
+        except Exception as e2:
+            logging.error(f"Fallback model training failed for {target}: {e2}")
+            mean_value = float(np.nanmean(y_train_clean)) if np.isfinite(np.nanmean(y_train_clean)) else 0.0
+            metadata = {"used_features": good_features, "note": "training_failed"}
+            return None, pd.Series(np.full(len(test_X), mean_value), index=test_X.index), metadata
 
-    # Predict
+    # ----------------- PREDICTION -----------------
     try:
-        X_test = X_test.reindex(columns=X_train.columns)
-        preds = pd.Series(best_model.predict(X_test), index=test_df.index)
-        preds = preds.fillna(float(y_train.mean()))
-        logging.debug(f"XGBoost predictions shape for {target}: {preds.shape}")
+        preds = pd.Series(best_model.predict(X_test_clean), index=test_X.index)
     except Exception as e:
         logging.error(f"Prediction failed for {target}: {e}")
-        mean_value = float(y_train.mean()) if np.isfinite(y_train.mean()) else 0.0
-        preds = pd.Series(np.full(len(test_df), mean_value), index=test_df.index)
+        mean_value = float(np.nanmean(y_train_clean)) if np.isfinite(np.nanmean(y_train_clean)) else 0.0
+        preds = pd.Series(np.full(len(test_X), mean_value), index=test_X.index)
+        metadata["note"] = "prediction_failed"
 
-    # Clip predictions to realistic range
+    # ----------------- CLIPPING -----------------
     try:
-        upper_bound = y_train.max() * 1.5 if y_train.max() > 0 else 1.0
-        preds = preds.clip(lower=0, upper=upper_bound)
-        logging.debug(f"Predictions clipped to range [0, {upper_bound}] for {target}")
+        upper_bound = np.nanmax(y_train_clean) * 1.5 if np.nanmax(y_train_clean) > 0 else 1.0
+        preds = preds.fillna(np.nanmean(y_train_clean)).clip(lower=0, upper=upper_bound)
     except Exception as e:
         logging.error(f"Prediction clipping failed for {target}: {e}")
-        mean_value = float(y_train.mean()) if np.isfinite(y_train.mean()) else 0.0
-        preds = pd.Series(np.full(len(test_df), mean_value), index=test_df.index)
+        mean_value = float(np.nanmean(y_train_clean)) if np.isfinite(np.nanmean(y_train_clean)) else 0.0
+        preds = pd.Series(np.full(len(test_X), mean_value), index=test_X.index)
+        metadata["note"] = "clipping_failed"
 
-    return best_model, preds
+    return best_model, preds, metadata

@@ -8,101 +8,92 @@ import logging
 
 from ..config import SEED
 
-# Set up logging
 logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
 
+
 def run_lightgbm(train_df: pd.DataFrame, test_df: pd.DataFrame, features: list[str], target: str):
-    """Train a LightGBM model with optional quantile prediction for uncertainty bounds."""
-    
+    """
+    Train a LightGBM model compatible with multiple features, with fallback for small datasets.
+    Returns: (trained_model, predictions, metadata)
+    """
+
+    # --- Validate inputs ---
     if not isinstance(train_df, pd.DataFrame) or not isinstance(test_df, pd.DataFrame):
-        logging.error(f"Invalid input types: train_df={type(train_df)}, test_df={type(test_df)}")
         raise ValueError("train_df and test_df must be pandas DataFrames")
 
-    # Ensure indices are sorted
-    train_df = train_df.copy().reindex(index=train_df.index.sort_values())
-    test_df = test_df.copy().reindex(index=test_df.index.sort_values())
+    train_df = train_df.copy().sort_index()
+    test_df = test_df.copy().sort_index()
 
-    # Validate features
     missing_features = [f for f in features if f not in train_df.columns or f not in test_df.columns]
     if missing_features:
-        logging.error(f"Features missing in train_df or test_df: {missing_features}")
-        raise ValueError(f"Features {missing_features} not found in train_df or test_df")
+        raise ValueError(f"Features missing in train/test: {missing_features}")
 
     X_train, y_train = train_df[features].copy(), train_df[target].copy()
     X_test = test_df[features].copy()
 
-    # Validate feature count (expected 112 from log)
-    expected_features = 112
-    if X_train.shape[1] != expected_features or X_test.shape[1] != expected_features:
-        logging.warning(f"Feature count mismatch: expected {expected_features}, got {X_train.shape[1]} in train, {X_test.shape[1]} in test")
-
-    # Impute NaNs and infinite values
-    imputer = SimpleImputer(strategy='mean')
-    X_train = pd.DataFrame(imputer.fit_transform(X_train), columns=X_train.columns, index=X_train.index)
-    X_test = pd.DataFrame(imputer.transform(X_test), columns=X_test.columns, index=X_test.index)
+    # --- Impute ---
+    imputer = SimpleImputer(strategy="mean")
+    X_train = pd.DataFrame(imputer.fit_transform(X_train), columns=features, index=X_train.index)
+    X_test = pd.DataFrame(imputer.transform(X_test), columns=features, index=X_test.index)
     y_train = y_train.replace([np.inf, -np.inf], np.nan).fillna(y_train.mean())
-    logging.debug(f"X_train shape: {X_train.shape}, X_test shape: {X_test.shape}")
 
-    # Skip if training data is too small
+    # --- Fallback for small dataset ---
     if len(X_train) < 5 or y_train.isna().all():
-        logging.warning(f"Training set too small or all NaN for {target} ({len(X_train)} rows). Returning mean.")
-        mean_value = float(y_train.mean()) if np.isfinite(y_train.mean()) else 0.0
-        dummy_preds = np.full(len(X_test), mean_value)
-        return None, dummy_preds, (dummy_preds, dummy_preds)
+        logging.warning(f"Small training set for {target}. Returning mean prediction.")
+        mean_val = float(y_train.mean()) if np.isfinite(y_train.mean()) else 0.0
+        preds = np.full(len(X_test), mean_val)
+        metadata = {"lower_preds": preds, "upper_preds": preds, "note": "fallback"}
+        return None, preds, metadata
 
-    # Hyperparameter grid
+    # --- Hyperparameter grid ---
     params = {
-        'num_leaves': [31, 63],
-        'learning_rate': [0.1, 0.05],
-        'n_estimators': [200, 400],
+        'num_leaves': [8, 16],
+        'learning_rate': [0.05, 0.1],
+        'n_estimators': [10, 50],
         'subsample': [0.8, 1.0],
         'colsample_bytree': [0.8, 1.0],
     }
 
-    # Base model with GridSearchCV
+    # --- Train with GridSearchCV ---
     try:
-        base_model = LGBMRegressor(random_state=SEED, verbose=-1)
-        grid = GridSearchCV(base_model, params, scoring='r2', cv=3, n_jobs=-1)
+        model = LGBMRegressor(random_state=SEED, verbose=-1)
+        grid = GridSearchCV(model, params, scoring="r2", cv=3, n_jobs=-1)
         grid.fit(X_train, y_train)
         best_model = grid.best_estimator_
-        logging.debug(f"Best LightGBM parameters: {grid.best_params_}")
+        logging.debug(f"Best params for {target}: {grid.best_params_}")
     except Exception as e:
         logging.error(f"GridSearchCV failed for {target}: {e}")
-        mean_value = float(y_train.mean()) if np.isfinite(y_train.mean()) else 0.0
-        return None, np.full(len(X_test), mean_value), (np.full(len(X_test), mean_value), np.full(len(X_test), mean_value))
+        mean_val = float(y_train.mean()) if np.isfinite(y_train.mean()) else 0.0
+        preds = np.full(len(X_test), mean_val)
+        metadata = {"lower_preds": preds, "upper_preds": preds, "note": "fallback"}
+        return None, preds, metadata
 
-    # Ensure X_test aligns with training features
-    X_test = X_test.reindex(columns=X_train.columns)
+    # --- Predictions ---
+    X_test = X_test.reindex(columns=X_train.columns, fill_value=0.0)
     try:
         preds = best_model.predict(X_test)
         preds = np.nan_to_num(preds, nan=float(y_train.mean()))
-        logging.debug(f"LightGBM predictions shape: {preds.shape}")
     except Exception as e:
         logging.error(f"Prediction failed for {target}: {e}")
-        mean_value = float(y_train.mean()) if np.isfinite(y_train.mean()) else 0.0
-        preds = np.full(len(X_test), mean_value)
+        preds = np.full(len(X_test), float(y_train.mean()))
 
-    # Quantile models for prediction intervals
+    # --- Optional: Quantile bounds ---
     try:
-        lower_model = LGBMRegressor(
-            objective='quantile', alpha=0.05,
-            random_state=SEED, verbose=-1, **grid.best_params_
-        )
-        upper_model = LGBMRegressor(
-            objective='quantile', alpha=0.95,
-            random_state=SEED, verbose=-1, **grid.best_params_
-        )
+        lower_model = LGBMRegressor(objective="quantile", alpha=0.05, random_state=SEED, verbose=-1, **grid.best_params_)
+        upper_model = LGBMRegressor(objective="quantile", alpha=0.95, random_state=SEED, verbose=-1, **grid.best_params_)
         lower_model.fit(X_train, y_train)
         upper_model.fit(X_train, y_train)
-        lower_preds = lower_model.predict(X_test)
-        upper_preds = upper_model.predict(X_test)
-        lower_preds = np.nan_to_num(lower_preds, nan=float(y_train.mean()))
-        upper_preds = np.nan_to_num(upper_preds, nan=float(y_train.mean()))
-        logging.debug(f"Quantile predictions: lower shape={lower_preds.shape}, upper shape={upper_preds.shape}")
+        lower_preds = np.nan_to_num(lower_model.predict(X_test), nan=float(y_train.mean()))
+        upper_preds = np.nan_to_num(upper_model.predict(X_test), nan=float(y_train.mean()))
     except Exception as e:
-        logging.error(f"Quantile model training/prediction failed for {target}: {e}")
-        mean_value = float(y_train.mean()) if np.isfinite(y_train.mean()) else 0.0
-        lower_preds = np.full(len(X_test), mean_value)
-        upper_preds = np.full(len(X_test), mean_value)
+        logging.warning(f"Quantile prediction failed for {target}: {e}")
+        lower_preds = np.full(len(X_test), float(y_train.mean()))
+        upper_preds = np.full(len(X_test), float(y_train.mean()))
 
-    return best_model, preds, (lower_preds, upper_preds)
+    metadata = {
+        "lower_preds": lower_preds,
+        "upper_preds": upper_preds,
+        "note": "success"
+    }
+
+    return best_model, preds, metadata

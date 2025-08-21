@@ -1,106 +1,125 @@
 from __future__ import annotations
 import os
 import joblib
-from typing import Any, Tuple
+import json
 import logging
-
+import numpy as np
+import pandas as pd
+from typing import Any, Tuple, Union
+from pathlib import Path
 from ..config import MODEL_DIR, FEATURE_COUNT
+from tensorflow.keras.models import Model, Sequential
+
+
+logging.basicConfig(level=logging.DEBUG, format="%(asctime)s - %(levelname)s - %(message)s")
+
 
 # Set up logging
 logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
 
-def _ensure_dir(path: str) -> None:
-    """Create directory if it does not exist."""
-    try:
-        if not isinstance(path, str):
-            logging.error(f"Invalid path type: expected str, got {type(path)}")
-            raise ValueError("path must be a string")
-        os.makedirs(path, exist_ok=True)
-        logging.debug(f"Ensured directory exists: {path}")
-    except Exception as e:
-        logging.error(f"Failed to create directory {path}: {e}")
-        raise
+# Ensure directory exists
+def _ensure_dir(path: str):
+    os.makedirs(path, exist_ok=True)
 
 def save_model(target: str, best_model_name: str, best_model: Any, features: list[str]) -> str:
-    """Save model, its name, target, and features to a file."""
-    # Validate inputs
+    """Save model (with Keras support) plus metadata into MODEL_DIR."""
+    # --- Input validation ---
     if not isinstance(target, str):
-        logging.error(f"Invalid target type: expected str, got {type(target)}")
-        raise ValueError("target must be a string")
+        raise ValueError(f"target must be a string, got {type(target)}")
     if not isinstance(best_model_name, str):
-        logging.error(f"Invalid model_name type: expected str, got {type(best_model_name)}")
-        raise ValueError("best_model_name must be a string")
+        raise ValueError(f"best_model_name must be a string, got {type(best_model_name)}")
     if best_model is None:
-        logging.error(f"Cannot save None model for target {target}")
         raise ValueError("best_model cannot be None")
-    if not isinstance(features, list):
-        logging.error(f"Invalid features type: expected list, got {type(features)}")
-        raise ValueError("features must be a list")
-    if not all(isinstance(f, str) for f in features):
-        logging.error(f"Invalid feature types in list: all must be strings")
-        raise ValueError("All features must be strings")
+    if not isinstance(features, list) or not all(isinstance(f, str) for f in features):
+        raise ValueError("features must be a list of strings")
 
-    # Validate feature count
-    expected_features = FEATURE_COUNT  # From config.py
-    if len(features) != expected_features:
-        logging.warning(f"Feature count mismatch for {target}: expected {expected_features}, got {len(features)}")
-
-    # Check for critical features
-    critical_features = ['exog_week', 'exog_month', 'exog_dow', 'exog_is_weekend', 'is_holiday']
-    missing_features = [f for f in critical_features if f not in features]
-    if missing_features:
-        logging.warning(f"Critical features missing for {target}: {missing_features}")
+    # --- Directory prep ---
+    _ensure_dir(MODEL_DIR)
+    base_path = os.path.join(MODEL_DIR, f"{target}_best_model")
 
     try:
-        _ensure_dir(MODEL_DIR)
-        path = os.path.join(MODEL_DIR, f"{target}_best_model.pkl")
-        payload = {
-            "target": target,
-            "model_name": best_model_name,
-            "model": best_model,
-            "features": features,
-        }
-        joblib.dump(payload, path)
-        logging.info(f"[{target}] Model saved to {path} with {len(features)} features")
-        return path
+        # --- Detect Keras ---
+        if isinstance(best_model, (Model, Sequential)):
+            keras_path = base_path + "_keras"
+            logging.info(f"[{target}] Detected Keras model, saving to {keras_path}")
+            best_model.save(keras_path)
+            payload = {
+                "target": target,
+                "model_name": best_model_name,
+                "model": None,  # model saved separately
+                "features": features,
+                "keras_path": keras_path,
+            }
+            meta_path = base_path + "_meta.pkl"
+            joblib.dump(payload, meta_path)
+            logging.info(f"[{target}] Keras model metadata saved to {meta_path}")
+            return keras_path
+
+        # --- Non-Keras (joblib pickle) ---
+        else:
+            path = base_path + ".pkl"
+            payload = {
+                "target": target,
+                "model_name": best_model_name,
+                "model": best_model,
+                "features": features,
+            }
+            joblib.dump(payload, path)
+            logging.info(f"[{target}] Non-Keras model saved to {path}")
+            return path
+
     except Exception as e:
-        logging.error(f"Failed to save model for {target} to {path}: {e}")
+        logging.error(f"Failed to save model for {target}: {e}")
         raise
 
+
 def load_model(target: str) -> Tuple[str, Any, list[str]]:
-    """Load model, its name, and features from a file."""
+    """Load model, its name, and features from a file (with Keras support)."""
     if not isinstance(target, str):
         logging.error(f"Invalid target type: expected str, got {type(target)}")
         raise ValueError("target must be a string")
 
     try:
-        path = os.path.join(MODEL_DIR, f"{target}_best_model.pkl")
-        if not os.path.exists(path):
-            logging.error(f"Model file not found for {target} at {path}")
-            raise FileNotFoundError(f"Model file not found: {path}")
-        payload = joblib.load(path)
-        
+        base_path = os.path.join(MODEL_DIR, f"{target}_best_model")
+        meta_path = base_path + "_meta.pkl"
+        if not os.path.exists(meta_path):
+            pkl_path = base_path + ".pkl"
+            if not os.path.exists(pkl_path):
+                logging.error(f"Model file not found for {target}")
+                raise FileNotFoundError(f"Model file not found for {target}")
+            payload = joblib.load(pkl_path)
+        else:
+            payload = joblib.load(meta_path)
+
         # Validate payload
         if not isinstance(payload, dict):
             logging.error(f"Invalid payload format for {target}: expected dict, got {type(payload)}")
             raise ValueError("Loaded payload must be a dictionary")
-        if not all(key in payload for key in ["target", "model_name", "model", "features"]):
+        if not all(k in payload for k in ["target", "model_name", "model", "features"]):
             logging.error(f"Missing required keys in payload for {target}: {list(payload.keys())}")
             raise ValueError("Payload missing required keys: target, model_name, model, features")
         if payload["target"] != target:
             logging.warning(f"Payload target {payload['target']} does not match requested target {target}")
         if not isinstance(payload["model_name"], str):
-            logging.error(f"Invalid model_name type in payload for {target}: expected str, got {type(payload['model_name'])}")
+            logging.error("model_name must be a string")
             raise ValueError("model_name must be a string")
-        if payload["model"] is None:
-            logging.error(f"Loaded None model for {target}")
-            raise ValueError("Loaded model cannot be None")
         if not isinstance(payload["features"], list):
-            logging.error(f"Invalid features type in payload for {target}: expected list, got {type(payload['features'])}")
+            logging.error("features must be a list")
             raise ValueError("features must be a list")
         if not all(isinstance(f, str) for f in payload["features"]):
-            logging.error(f"Invalid feature types in payload for {target}: all must be strings")
+            logging.error("All features must be strings")
             raise ValueError("All features must be strings")
+
+        # Reload Keras model if necessary
+        model = payload["model"]
+        if model is None and "keras_path" in payload:
+            keras_path = payload["keras_path"]
+            if not os.path.exists(keras_path):
+                logging.error(f"Keras model path missing: {keras_path}")
+                raise FileNotFoundError(f"Keras model path not found: {keras_path}")
+            from tensorflow.keras.models import load_model
+            logging.info(f"[{target}] Loading Keras model from {keras_path}")
+            model = load_model(keras_path)
 
         # Check for critical features
         critical_features = ['exog_week', 'exog_month', 'exog_dow', 'exog_is_weekend', 'is_holiday']
@@ -108,8 +127,87 @@ def load_model(target: str) -> Tuple[str, Any, list[str]]:
         if missing_features:
             logging.warning(f"Critical features missing in loaded model for {target}: {missing_features}")
 
-        logging.info(f"[{target}] Loaded model from {path} with {len(payload['features'])} features")
-        return payload["model_name"], payload["model"], payload["features"]
+        logging.info(f"[{target}] Loaded model with {len(payload['features'])} features")
+        return payload["model_name"], model, payload["features"]
+
     except Exception as e:
-        logging.error(f"Failed to load model for {target} from {path}: {e}")
+        logging.error(f"Failed to load model for {target}: {e}")
         raise
+
+def is_hybrid(model_name: str) -> bool:
+    return "hybrid" in model_name.lower() or "meta-ensemble" in model_name.lower()
+
+
+def predict(model_name: str, model: Union[Any, dict], X: pd.DataFrame, expected_features: list[str]) -> Any:
+    """Unified predict interface for single, hybrid, and meta-ensemble models, aligning features."""
+
+    # -----------------------------
+    # Align features
+    # -----------------------------
+    if isinstance(X, pd.DataFrame):
+        missing = [f for f in expected_features if f not in X.columns]
+        extra = [f for f in X.columns if f not in expected_features]
+        for f in missing:
+            X[f] = 0  # fill missing features with 0
+        if extra:
+            X = X[expected_features]  # drop extra
+    elif isinstance(X, dict):
+        # For hybrid/meta-ensemble with dict inputs, align each separately
+        for k in X:
+            missing = [f for f in expected_features if f not in X[k].columns]
+            for f in missing:
+                X[k][f] = 0
+            X[k] = X[k][expected_features]
+
+    # -----------------------------
+    # META-ENSEMBLE
+    # -----------------------------
+    if "meta-ensemble" in model_name.lower() and isinstance(model, dict):
+        base_models = model.get("base_models", {})
+        meta_model = model.get("meta_model", None)
+        base_preds = []
+
+        for name, submodel in base_models.items():
+            x = X if not isinstance(X, dict) else X.get(name, X)
+            if "xgb" in name.lower():
+                import xgboost as xgb
+                dmatrix = xgb.DMatrix(x)
+                pred = submodel.predict(dmatrix)
+            else:
+                pred = submodel.predict(x)
+            base_preds.append(pred)
+
+        meta_input = np.column_stack(base_preds)
+        return meta_model.predict(meta_input)
+
+    # -----------------------------
+    # HYBRID
+    # -----------------------------
+    elif "hybrid" in model_name.lower() and isinstance(model, dict):
+        preds = {}
+        for name, submodel in model.items():
+            x = X if not isinstance(X, dict) else X.get(name, X)
+            preds[name] = submodel.predict(x)
+        return preds
+
+    # -----------------------------
+    # SINGLE MODEL (Keras / Sklearn)
+    # -----------------------------
+    else:
+        if hasattr(model, "predict"):
+            x_input = X
+            # If DataFrame, convert to numpy
+            if isinstance(x_input, pd.DataFrame):
+                x_input = x_input.to_numpy()
+            # Ensure 2D for Sklearn or 3D for LSTM
+            if len(x_input.shape) == 1:
+                x_input = x_input.reshape(1, -1)
+            elif len(x_input.shape) == 2 and "lstm" in model_name.lower():
+                x_input = x_input.reshape((x_input.shape[0], 1, x_input.shape[1]))
+            pred = model.predict(x_input)
+            # Flatten to scalar if single value
+            if isinstance(pred, np.ndarray) and pred.size == 1:
+                return float(pred.flatten()[0])
+            return pred
+        else:
+            raise ValueError(f"Model {model_name} does not have a predict method.")

@@ -1,234 +1,175 @@
-from __future__ import annotations
+import os
 import pandas as pd
 import numpy as np
-from sklearn.metrics import mean_absolute_error, mean_squared_error
-from sklearn.impute import SimpleImputer
+import pandas as pd
 import logging
-import tensorflow as tf
-
-from ..config import FREQ, TARGET_COLUMNS
+import os
+from collections import defaultdict
+from ..utils.save_load import load_model, predict
 from ..utils.data_prep import create_features_combined
-from ..utils.clean import clean_features_fixed
+from ..config import TARGET_COLUMNS, FORECAST_WEEKS, MODEL_DIR
+from ..utils.data_prep import add_holiday_feature, _calendar_features
 
-logging.basicConfig(level=logging.DEBUG, format="%(asctime)s - %(levelname)s - %(message)s")
+def forecast_with_saved_models(base_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Generate multi-target forecasts using saved models for FORECAST_WEEKS,
+    with automatic reconstruction of missing calendar/lag features.
+    Computes metrics safely for each forecast step.
+    Saves the result to MODEL_DIR.
+    """
+    def evaluate_model(y_true, y_pred) -> dict:
+        """Safe regression metrics, handles dict/array/Series predictions."""
+        from sklearn.metrics import r2_score, mean_absolute_error, mean_squared_error
 
+        # Flatten dict predictions
+        if isinstance(y_pred, dict):
+            try:
+                pred_values = [v.flatten()[0] if hasattr(v, "flatten") else v for v in y_pred.values()]
+                y_pred = float(np.mean(pred_values))
+            except Exception:
+                y_pred = np.nan
 
-def predict_multi_target_next_n_weeks(
-    best_models: dict,
-    df_with_feats: pd.DataFrame,
-    base_df: pd.DataFrame,
-    features_by_target: dict,
-    n_weeks: int,
-    meta_info: dict | None = None,
-    oof_predictions: dict | None = None,
-    retrain_during_forecast: bool = True,
-) -> tuple[pd.DataFrame, dict]:
+        # Convert to arrays
+        y_true = np.array(y_true) if isinstance(y_true, (pd.Series, list)) else y_true
+        y_pred = np.array(y_pred) if isinstance(y_pred, (pd.Series, list)) else y_pred
 
-    FREQ = df_with_feats.index.freqstr or "W-SUN"
-    TARGET_COLUMNS = list(best_models.keys())
-    meta_buffers = {t: {"meta_train_X": [], "meta_train_y": []} for t in TARGET_COLUMNS}
+        # Broadcast scalar predictions
+        if np.isscalar(y_pred):
+            y_pred = np.full_like(y_true, fill_value=y_pred, dtype=float)
 
-    # ----------------------------
-    # Remove targets from features for imputer and model
-    # ----------------------------
-    feature_cols = [c for c in df_with_feats.columns if c not in TARGET_COLUMNS]
-    imputer = SimpleImputer(strategy="mean")
-    imputer.fit(df_with_feats[feature_cols])  # Fit only on features
+        # Mask NaNs/Infs
+        mask = np.isfinite(y_true) & np.isfinite(y_pred)
+        if not np.any(mask):
+            return {"r2": np.nan, "mae": np.nan, "rmse": np.nan, "corr": np.nan, "mape": np.nan}
 
-    # ----------------------------
-    # Helper: align features for model
-    # ----------------------------
-    def _align_features_for_model(X_df: pd.DataFrame, model_obj, fallback_cols: list) -> pd.DataFrame:
-        """
-        Ensure X_df has exactly the columns the model expects.
-        Missing columns are filled with 0.
-        Extra columns are dropped.
-        """
-        model_feat_names = getattr(model_obj, "feature_names_in_", fallback_cols)
-        X_aligned = X_df.reindex(columns=model_feat_names, fill_value=0.0)
-        return X_aligned
+        y_true_clean = y_true[mask]
+        y_pred_clean = y_pred[mask]
 
-    # ----------------------------
-    # Generate future features
-    # ----------------------------
-    def _generate_future_features(history: pd.DataFrame, next_index: pd.DatetimeIndex) -> pd.DataFrame:
-        future_stub = pd.DataFrame(index=next_index, columns=history.columns)
-    
-        # Adjust to new signature: train, test, cal, exog
-        _, test_feats, _ = create_features_combined(
-            history,        # train
-            future_stub,    # test
-            cal=None,       # or your calendar df if you have one
-            exog=None       # or your exogenous df if you have one
+        # Impute remaining NaNs/Infs
+        y_true = np.where(np.isfinite(y_true), y_true, float(np.mean(y_true_clean)))
+        y_pred = np.where(np.isfinite(y_pred), y_pred, float(np.mean(y_pred_clean)))
+
+        metrics = {}
+        try: metrics["r2"] = r2_score(y_true, y_pred) if np.std(y_true) > 1e-8 and np.std(y_pred) > 1e-8 else np.nan
+        except: metrics["r2"] = np.nan
+        try: metrics["mae"] = mean_absolute_error(y_true, y_pred)
+        except: metrics["mae"] = np.nan
+        try: metrics["rmse"] = np.sqrt(mean_squared_error(y_true, y_pred))
+        except: metrics["rmse"] = np.nan
+        try: metrics["corr"] = np.corrcoef(y_true, y_pred)[0,1] if np.std(y_true) > 1e-8 and np.std(y_pred) > 1e-8 else np.nan
+        except: metrics["corr"] = np.nan
+        try:
+            nonzero_mask = np.abs(y_true) > 1e-8
+            metrics["mape"] = np.mean(np.abs((y_true[nonzero_mask] - y_pred[nonzero_mask])/y_true[nonzero_mask]))*100 if np.any(nonzero_mask) else np.nan
+        except: metrics["mape"] = np.nan
+
+        return metrics
+
+    all_forecasts = []
+    df = base_df.copy()
+    missing_features_summary = defaultdict(set)
+
+    for week in range(FORECAST_WEEKS):
+        week_forecast = {}
+
+        # Generate features for the next week
+        X_next, _, _, _, feature_names = create_features_combined(
+            df, df.iloc[[-1]], targets=TARGET_COLUMNS
         )
 
-        # Keep only feature columns seen during training
-        test_feats = test_feats[feature_cols]
-
-        # --- STEP 1: clean features ---
-        cleaned_features = clean_features_fixed(test_feats, list(test_feats.columns))
-        test_feats = test_feats[cleaned_features]
-
-        # --- STEP 2: impute ---
-        test_feats = pd.DataFrame(imputer.transform(test_feats), columns=test_feats.columns, index=test_feats.index)
-
-        return test_feats
-
-
-    # ----------------------------
-    # Safe prediction
-    # ----------------------------
-    def _predict_with_any_model(model_obj, X_next_df: pd.DataFrame, target: str, step: int) -> float:
-        try:
-            if not isinstance(X_next_df, pd.DataFrame):
-                return float(base_df[target].mean())
-
-            # SARIMAX
-            if hasattr(model_obj, "get_forecast"):
-                exog_cols = getattr(model_obj, "exog_names", None)
-                exog_cols = list(exog_cols) if exog_cols is not None else []
-                exog_next = X_next_df.reindex(columns=exog_cols).iloc[:1] if exog_cols else None
-                fc = model_obj.get_forecast(steps=1, exog=exog_next)
-                pred = float(fc.predicted_mean.iloc[0])
-                return pred if np.isfinite(pred) else float(base_df[target].mean())
-
-            # ML / LGBM / XGB / HGB / TensorFlow
-            if hasattr(model_obj, "predict"):
-                X_next = _align_features_for_model(X_next_df, model_obj, list(X_next_df.columns))
-
-                arr = np.asarray(X_next, dtype=np.float32)
-                if arr.ndim == 1:
-                    arr = arr.reshape(1, -1)
-
-                if "tensorflow" in str(type(model_obj)).lower():
-                    pred = model_obj.predict(arr, verbose=0)
-                else:
-                    pred = model_obj.predict(arr)
-
-                pred = np.nan_to_num(np.asarray(pred).flatten()[0], nan=float(base_df[target].mean()))
-                return float(pred) if np.isfinite(pred) else float(base_df[target].mean())
-
-        except Exception as e:
-            logging.error(f"Model prediction failed for {target} at step {step}: {e}")
-            return float(base_df[target].mean())
-
-    # ----------------------------
-    # Retraining helper
-    # ----------------------------
-    def _safe_retrain_model(model_obj, X_train, y_train, target: str, step: int):
-        if not retrain_during_forecast:
-            return
-        try:
-            X_train = np.asarray(X_train)
-            y_train = np.asarray(y_train)
-            mask = np.isfinite(y_train)
-            X_train, y_train = X_train[mask], y_train[mask]
-            if len(y_train) < 5 or np.nanstd(y_train) > 1e6:
-                return
-
-            # Transform only
-            X_train = pd.DataFrame(imputer.transform(X_train), columns=getattr(model_obj, "feature_names_in_", feature_cols))
-
-            if hasattr(model_obj, "partial_fit"):
-                model_obj.partial_fit(X_train, y_train)
-            elif hasattr(model_obj, "fit"):
-                model_feat_names = getattr(model_obj, "feature_names_in_", feature_cols)
-                X_train = X_train.reindex(columns=model_feat_names, fill_value=0.0)
-                model_obj.fit(X_train, y_train)
-        except Exception as e:
-            logging.error(f"Retraining failed for {target} at step {step}: {e}")
-
-    # ----------------------------
-    # Forecast loop
-    # ----------------------------
-    history = base_df.copy()
-    preds_per_target = {t: [] for t in TARGET_COLUMNS}
-
-    for step in range(n_weeks):
-        next_index = pd.date_range(start=history.index.max() + pd.Timedelta(weeks=1), periods=1, freq=FREQ)
-        history = pd.concat([history, pd.DataFrame(index=next_index, columns=history.columns)])
-
-        test_feats = _generate_future_features(history, next_index)
-
         for target in TARGET_COLUMNS:
-            pred_value = 0.0
-            if target not in best_models:
-                preds_per_target[target].append(pred_value)
-                history.at[next_index[0], target] = pred_value
-                continue
-
-            best_name, best_model = best_models[target]
-
-            # --- Build safe X_next ---
-            feature_list = (features_by_target.get(target) or [])
-            cols_for_next = feature_list or list(test_feats.columns)
-            X_next = _align_features_for_model(test_feats.iloc[:1], best_model, cols_for_next)
-
             try:
-                # Meta-Ensemble
-                if best_name == "Meta-Ensemble":
-                    base_models, meta_model = meta_info[target]
-                    model_preds = [_predict_with_any_model(base_models[m], X_next, target, step) for m in sorted(base_models.keys())]
-                    pred_value = float(np.asarray(meta_model.predict([model_preds]))[0]) if all(np.isfinite(model_preds)) else float(base_df[target].mean())
+                model_name, model_obj, features = load_model(target)
 
-                    if retrain_during_forecast:
-                        meta_buffers[target]["meta_train_X"].append(model_preds)
-                        meta_buffers[target]["meta_train_y"].append(pred_value)
-                        _safe_retrain_model(meta_model, np.asarray(meta_buffers[target]["meta_train_X"]),
-                                            np.asarray(meta_buffers[target]["meta_train_y"]), target, step)
+                # -----------------------------
+                # Align features & auto-generate missing
+                # -----------------------------
+                X_target_df = X_next.copy()
+                
+                # Reconstruct missing features if possible
+                for f in features:
+                    if f not in X_target_df.columns:
+                        missing_features_summary[target].add(f)
 
-                # Hybrid SARIMAX
-                elif isinstance(best_name, str) and "Hybrid SARIMAX" in best_name:
-                    sarimax = best_model["sarimax"]
-                    ml_model = best_model["ml_model"]
-                    res_scale = best_model.get("residual_scale", 1.0)
-                    exog_cols = getattr(sarimax, "exog_names", [])
-                    exog_next = X_next.reindex(columns=exog_cols) if exog_cols else None
+                        # Reconstruct lags: 'exog_<target>_lagN'
+                        if f.startswith(f"exog_{target}_lag"):
+                            lag_n = int(f.split("lag")[-1])
+                            X_target_df[f] = df[target].shift(lag_n).iloc[-1]
+                        
+                        # Reconstruct rolling: 'rollmean' or 'rollstd'
+                        elif f.startswith(f"exog_{target}_roll"):
+                            window = int(f.split("_")[-1])
+                            if "mean" in f:
+                                X_target_df[f] = df[target].shift(1).rolling(window).mean().iloc[-1]
+                            else:
+                                X_target_df[f] = df[target].shift(1).rolling(window).std().iloc[-1]
+                        
+                        # Reconstruct diff or pct change
+                        elif f.startswith(f"exog_{target}_diff"):
+                            X_target_df[f] = df[target].diff(1).iloc[-1]
+                        elif f.startswith(f"exog_{target}_pct"):
+                            X_target_df[f] = df[target].pct_change(1).iloc[-1]
+                        
+                        # Reconstruct calendar/holiday features
+                        elif f.startswith("exog_") or f == "is_holiday":
+                            cal_features = _calendar_features(pd.DatetimeIndex([df.index[-1] + pd.Timedelta(weeks=1)]))
+                            cal_features = add_holiday_feature(cal_features)
+                            X_target_df[f] = cal_features[f].iloc[-1]
+                        
+                        # Fallback: zero
+                        else:
+                            X_target_df[f] = 0
 
-                    sarimax_part = float(sarimax.get_forecast(steps=1, exog=exog_next).predicted_mean.iloc[0]) if exog_next is not None else float(base_df[target].mean())
-                    res_part = _predict_with_any_model(ml_model, X_next, target, step) * res_scale
-                    pred_value = sarimax_part + res_part
+                # Subset to exactly the features model expects
+                X_target_df = X_target_df[features]
 
-                    if retrain_during_forecast:
-                        res_train_target = history[target] - sarimax.predict(start=history.index[0], end=history.index[-1])
-                        _safe_retrain_model(ml_model, df_with_feats.reindex(columns=cols_for_next).loc[history.index], res_train_target, target, step)
+                # Prepare input for predict
+                X_input = X_target_df.iloc[-1:].to_numpy()
 
-                # Plain ML / LSTM
-                else:
-                    pred_value = _predict_with_any_model(best_model, X_next, target, step)
-                    if retrain_during_forecast:
-                        _safe_retrain_model(best_model, df_with_feats.reindex(columns=cols_for_next).loc[history.index],
-                                            history[target], target, step)
+                # -----------------------------
+                # Make prediction
+                # -----------------------------
+                pred = predict(model_name, model_obj, X_input, expected_features=features)
+
+                # Hybrid/dict handling
+                if isinstance(pred, dict):
+                    pred = float(np.mean([v.flatten()[0] if hasattr(v, "flatten") else v 
+                                          for v in pred.values()]))
+
+                elif isinstance(pred, (list, pd.Series, np.ndarray)):
+                    pred = float(np.array(pred).flatten()[0])
+
+                week_forecast[target] = pred
+
+                # -----------------------------
+                # Compute metrics for this step
+                # -----------------------------
+                metrics = evaluate_model([df[target].iloc[-1]], [pred])
+                logging.info(f"Week {week+1} | Target '{target}' | Metrics: {metrics}")
 
             except Exception as e:
-                logging.error(f"Prediction failed for target '{target}' at step {step+1}: {e}")
-                pred_value = float(base_df[target].mean())
+                logging.warning(f"Failed to forecast for {target} at week {week+1}: {e}")
+                week_forecast[target] = None
 
-            preds_per_target[target].append(pred_value)
-            history.at[next_index[0], target] = pred_value
+        # Append forecast to df for next iteration
+        new_index = df.index[-1] + pd.Timedelta(weeks=1)
+        df.loc[new_index] = week_forecast
 
-        # carry-forward safety
-        for t in TARGET_COLUMNS:
-            if len(preds_per_target[t]) < step + 1:
-                last_value = history[t].iloc[-2] if len(history[t]) > 1 else float(base_df[t].mean())
-                preds_per_target[t].append(last_value)
-                history.at[next_index[0], t] = last_value
+        # Store the week's forecast
+        week_forecast['date'] = new_index
+        all_forecasts.append(week_forecast)
 
-    forecast_index = pd.date_range(start=base_df.index.max() + pd.Timedelta(weeks=1), periods=n_weeks, freq=FREQ)
-    forecast_df = pd.DataFrame({t: preds_per_target[t] for t in TARGET_COLUMNS}, index=forecast_index)
+    forecast_df = pd.DataFrame(all_forecasts).set_index('date')
 
-    metrics_dict = {}
-    if oof_predictions:
-        for target, (y_true_raw, y_pred_raw) in oof_predictions.items():
-            y_true = np.asarray(y_true_raw, dtype=float)
-            y_pred = np.asarray(y_pred_raw, dtype=float)
-            mask = np.isfinite(y_true) & np.isfinite(y_pred)
-            if mask.sum() == 0:
-                continue
-            mae = mean_absolute_error(y_true[mask], y_pred[mask])
-            rmse = mean_squared_error(y_true[mask], y_pred[mask]) ** 0.5
-            denom = np.where(y_true[mask] == 0, np.nan, y_true[mask])
-            mape = np.nanmean(np.abs((y_true[mask] - y_pred[mask]) / denom)) * 100
-            metrics_dict[target] = {"MAE": mae, "RMSE": rmse, "MAPE%": mape}
+    # Save CSV
+    os.makedirs(MODEL_DIR, exist_ok=True)
+    out_path = os.path.join(MODEL_DIR, "next_forecasts_all_targets.csv")
+    forecast_df.to_csv(out_path)
+    logging.info(f"Saved forecast CSV to {out_path}")
 
-    return forecast_df, metrics_dict
+    # Log missing features summary
+    for target, feats in missing_features_summary.items():
+        if feats:
+            logging.info(f"Target '{target}' had missing features reconstructed: {sorted(feats)}")
+
+    return forecast_df

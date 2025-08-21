@@ -4,9 +4,11 @@ import pandas as pd
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.impute import SimpleImputer
 import logging
+import os
+import joblib
 
 from ..utils.metrics import evaluate_model
-from ..config import METRIC
+from ..config import METRIC, MODEL_DIR
 
 # Set up logging
 logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -74,33 +76,50 @@ def run_meta_ensemble(oof_preds_by_model: dict[str, pd.Series], oof_true: pd.Ser
     return metrics, meta_preds, meta_model, common_idx
 
 
-def select_best(results_dict: dict, metric: str = METRIC):
+def select_best(results_dict: dict, target: str, save_dir: str = MODEL_DIR):
     """
-    Select the best model based on the specified metric.
-    Handles edge cases where results_dict is empty or metrics are missing.
+    Pick the best model for a given target based on METRIC from config.py and save it.
+
+    Args:
+        results_dict: dict mapping model_name -> (metrics, preds, model, ...)
+        target: str, the target column (e.g., 'arrivals')
+        save_dir: str, directory to save .pkl models
+    Returns:
+        (best_model_name, best_result)
     """
     if not results_dict:
-        logging.error("results_dict is empty")
+        logging.error(f"[{target}] results_dict is empty")
         raise ValueError("results_dict is empty")
 
     try:
-        # Filter models with valid metric values
+        # Only keep models with the metric and valid values
         valid_models = [
             (name, result) for name, result in results_dict.items()
-            if metric in result[0] and np.isfinite(result[0][metric])
+            if METRIC in result[0] and np.isfinite(result[0][METRIC])
         ]
         if not valid_models:
-            logging.error(f"No models have valid {metric} values")
-            raise ValueError(f"No models have valid {metric} values")
-        
-        best_model = max(valid_models, key=lambda x: x[1][0][metric])
-        logging.debug(f"Selected best model: {best_model[0]} with {metric}: {best_model[1][0][metric]}")
-        return best_model
-    except (KeyError, ValueError) as e:
-        logging.error(f"Failed to select best model: {e}")
-        # Fallback to first model with a default metric value
-        for name, result in results_dict.items():
-            if metric in result[0]:
-                logging.warning(f"Falling back to model {name} with {metric}: {result[0][metric]}")
-                return name, result
-        raise ValueError(f"Could not select best model based on metric {metric}")
+            logging.error(f"[{target}] No models with valid {METRIC}")
+            raise ValueError(f"No models with valid {METRIC} for {target}")
+
+        # For r² we want max, for error metrics (rmse, mae) we want min
+        if METRIC.lower() in ["r2", "r²", "corr", "correlation"]:
+            best_model_name, best_result = max(valid_models, key=lambda x: x[1][0][METRIC])
+        else:
+            best_model_name, best_result = min(valid_models, key=lambda x: x[1][0][METRIC])
+
+        best_val = best_result[0][METRIC]
+        logging.debug(f"[{target}] Best model: {best_model_name} ({METRIC}={best_val:.4f})")
+
+        # Save the model
+        model_obj = best_result[2] if len(best_result) >= 3 else None
+        if model_obj is not None:
+            os.makedirs(save_dir, exist_ok=True)
+            filepath = os.path.join(save_dir, f"{target}_best_model_{best_model_name}.pkl")
+            joblib.dump(model_obj, filepath)
+            logging.info(f"[{target}] Saved best model '{best_model_name}' → {filepath}")
+
+        return best_model_name, best_result
+
+    except Exception as e:
+        logging.error(f"[{target}] Failed to select best model: {e}")
+        raise

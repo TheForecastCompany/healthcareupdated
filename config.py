@@ -24,13 +24,8 @@ TARGET_COLUMNS: list[str] = [
     ).split(",")
 ]
 
-# Exogenous variables (features starting with exog_, holiday indicators, trends)
-EXOG_COLUMNS: list[str] = [
-    c.strip() for c in os.getenv(
-        "EXOG_COLUMNS",
-        "exog_staffing,exog_weather,holiday_trend,exog_flu_index"
-    ).split(",")
-]
+# Remove EXOG_COLUMNS entirely, only use targets for features
+EXOG_COLUMNS: list[str] = []
 
 CSV_PATH: str = os.getenv("CSV_PATH", "abington_ed_synthetic_weekly_2019_present.csv")
 N_SPLITS: int = int(os.getenv("N_SPLITS", 5))
@@ -43,7 +38,7 @@ FEATURE_COUNT: int = 112  # Expected number of features from log
 MODEL_DIR: str = os.getenv("MODEL_DIR", "models/")
 
 # Number of weeks ahead to forecast
-FORECAST_WEEKS: int = int(os.getenv("FORECAST_WEEKS", 13))
+FORECAST_WEEKS: int = 13
 
 # ----------------------------- VALIDATION -----------------------------
 def validate_config():
@@ -67,13 +62,8 @@ def validate_config():
             logging.error(f"TARGET_COLUMNS missing in CSV: {missing_targets}")
             raise ValueError(f"TARGET_COLUMNS missing in CSV: {missing_targets}")
 
-        # Check exogenous columns
-        missing_exog = [e for e in EXOG_COLUMNS if e not in df.columns]
-        if missing_exog:
-            logging.warning(f"EXOG_COLUMNS missing in CSV (optional, may affect SARIMAX/XGB): {missing_exog}")
-
         logging.debug(f"Validated CSV_PATH: {CSV_PATH}, DATE_COLUMN: {DATE_COLUMN}, "
-                      f"TARGET_COLUMNS: {TARGET_COLUMNS}, EXOG_COLUMNS: {EXOG_COLUMNS}")
+                      f"TARGET_COLUMNS: {TARGET_COLUMNS}")
     except Exception as e:
         logging.error(f"Configuration validation failed: {e}")
         raise
