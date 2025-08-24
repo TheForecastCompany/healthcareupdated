@@ -8,11 +8,11 @@ logging.basicConfig(level=logging.DEBUG, format="%(asctime)s - %(levelname)s - %
 
 def build_best_models(
     trained_models: dict[str, dict],
-    oof_predictions: dict[str, dict]
-) -> dict:
+    oof_predictions: dict[str, dict[str, tuple[pd.Series, pd.Series]]]
+) -> dict[str, tuple[str, object, list[str]]]:
     """
-    Build a standardized best_models dict compatible with forecast_with_saved_models.
-    
+    Build a standardized best_models dict compatible with forecast_next_n_weeks.
+
     Parameters
     ----------
     trained_models : dict
@@ -27,9 +27,12 @@ def build_best_models(
     -------
     best_models : dict
         Dictionary: {target: (model_name, model_obj, feature_list)}
-        Meta-ensembles are stored as a dict: {"meta_model": ..., "base_models": {...}}
     """
-    best_models = {}
+    import logging
+    import numpy as np
+    import pandas as pd
+
+    best_models: dict[str, tuple[str, object, list[str]]] = {}
 
     for target, models_dict in trained_models.items():
         if target not in oof_predictions:
@@ -47,6 +50,7 @@ def build_best_models(
 
         for model_name in model_names:
             model_obj = models_dict[model_name]
+
             try:
                 y_true, y_pred = oof_predictions[target][model_name]
                 mask = np.isfinite(y_true) & np.isfinite(y_pred)
@@ -54,18 +58,15 @@ def build_best_models(
                     raise ValueError("No valid values to compute metric")
                 corr = np.corrcoef(y_true[mask], y_pred[mask])[0, 1]
                 metric_val = corr if np.isfinite(corr) else -np.inf
+
             except Exception as e:
                 logging.warning(f"Could not compute metric for {target} / {model_name}: {e}")
                 metric_val = -np.inf
 
             if metric_val > best_metric:
                 best_metric = metric_val
-                # Handle meta-ensemble features
-                if isinstance(model_obj, dict) and "meta_model" in model_obj:
-                    features = []  # Meta-ensemble may not have standard features
-                else:
-                    features = getattr(model_obj, "feature_names_in_", None)
-                    features = list(features) if features is not None else []
+                features = getattr(model_obj, "feature_names_in_", None)
+                features = list(features) if features is not None else []
                 best_model_tuple = (model_name, model_obj, features)
 
         if best_model_tuple is not None:
@@ -76,4 +77,5 @@ def build_best_models(
             best_models[target] = ("Fallback", None, [])
 
     return best_models
+
 

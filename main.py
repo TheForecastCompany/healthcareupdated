@@ -66,8 +66,12 @@ def _train_for_target(
     target: str,
     hybrid_residual_models: list[str] = ["xgb", "lgbm", "lstm"]
 ):
-    logging.info(f"\n=== START TRAINING TARGET: {target} ===")
+    import logging
+    import os
+    import numpy as np
+    from sklearn.impute import SimpleImputer
 
+    logging.info(f"\n=== START TRAINING TARGET: {target} ===")
     if target not in df_numeric.columns:
         raise ValueError(f"Target '{target}' not found in DataFrame columns")
 
@@ -78,7 +82,9 @@ def _train_for_target(
     # -----------------------------
     try:
         X_full, _, y_full, _, feature_names = create_features_combined(
-            train_df=df_numeric, test_df=df_numeric.iloc[[-1]], targets=[target]
+            train_df=df_numeric,
+            test_df=df_numeric.iloc[[-1]],
+            targets=[target]
         )
         X_full = X_full.reindex(columns=feature_names, fill_value=np.nan)
         X_full = X_full.reindex(df_numeric.index)  # Align rows
@@ -87,9 +93,11 @@ def _train_for_target(
         if X_full.isna().any().any():
             logging.warning(f"[{target}] NaNs detected in features, applying mean imputation")
             imputer = SimpleImputer(strategy="mean")
-            X_full = pd.DataFrame(imputer.fit_transform(X_full),
-                                  columns=X_full.columns,
-                                  index=X_full.index)
+            X_full = pd.DataFrame(
+                imputer.fit_transform(X_full),
+                columns=X_full.columns,
+                index=X_full.index
+            )
     except Exception as e:
         logging.critical(f"[{target}] Feature generation failed: {e}", exc_info=True)
         raise RuntimeError(f"Feature generation failed for target '{target}'") from e
@@ -111,10 +119,11 @@ def _train_for_target(
                 for residual_model in hybrid_residual_models:
                     try:
                         model_obj, preds, metrics = wrap_hybrid(
-                            X_full, X_full, y_full, y_full, feature_names, target,
-                            residual_model=residual_model
+                            X_full, X_full, y_full, y_full,
+                            feature_names, target, residual_model=residual_model
                         )
-                        if metrics and (best_metrics is None or metrics.get(METRIC, -np.inf) > best_metrics.get(METRIC, -np.inf)):
+                        if metrics and (best_metrics is None or
+                                        metrics.get(METRIC, -np.inf) > best_metrics.get(METRIC, -np.inf)):
                             best_metrics, best_preds, best_model = metrics, preds, model_obj
                     except Exception as e:
                         logging.error(f"[{target}] Hybrid residual '{residual_model}' failed: {e}", exc_info=True)
@@ -137,7 +146,6 @@ def _train_for_target(
                 [X_full, df_numeric[other_targets + [target]]] if other_targets else [X_full, df_numeric[[target]]],
                 axis=1
             )
-
             avg_metrics, oof_pred, oof_true, models, _ = time_series_cv_predict(
                 fn, model_input, features=feature_names, target=target,
                 n_splits=N_SPLITS, return_splits=True
@@ -161,36 +169,31 @@ def _train_for_target(
     # Step 3: Meta-Ensemble
     # -----------------------------
     try:
-        base_oof_dict = {k: v[1] for k, v in results.items() if v[1] is not None}
-        if base_oof_dict:
-            meta_metrics, meta_oof_pred, meta_model, _ = run_meta_ensemble(base_oof_dict, y_full)
-            if meta_oof_pred is None or not np.all(np.isfinite(meta_oof_pred)):
-                mean_val = float(y_full.mean() if np.isfinite(y_full.mean()) else 0.0)
-                meta_oof_pred = pd.Series(np.full(len(y_full), mean_val), index=y_full.index)
-                meta_metrics = {}
-                logging.warning(f"[{target}] Meta-Ensemble produced invalid predictions. Using mean fallback.")
+        meta_metrics, meta_oof_pred, meta_model, _ = run_meta_ensemble(
+            {k: v[1] for k, v in results.items() if v[1] is not None},
+            y_full
+        )
+        if meta_oof_pred is None or not np.all(np.isfinite(meta_oof_pred)):
+            mean_val = float(y_full.mean() if np.isfinite(y_full.mean()) else 0.0)
+            meta_oof_pred = pd.Series(np.full(len(y_full), mean_val), index=y_full.index)
+            meta_metrics = {}
+            logging.warning(f"[{target}] Meta-Ensemble produced invalid predictions. Using mean fallback.")
 
-            # Wrap meta-ensemble in the forecast-friendly dict
-            meta_package = {
-                "meta_model": meta_model,
-                "base_models": {k: model_objs[k] for k in base_oof_dict.keys()},
-                "imputer": None  # or keep your imputer if you want
-            }
-            results["Meta-Ensemble"] = (meta_metrics, meta_oof_pred, meta_package)
-            metrics_by_model["Meta-Ensemble"] = meta_metrics
-            model_objs["Meta-Ensemble"] = meta_package
-        else:
-            logging.warning(f"[{target}] No valid base models for Meta-Ensemble")
+        results["Meta-Ensemble"] = (meta_metrics, meta_oof_pred, [meta_model])
+        metrics_by_model["Meta-Ensemble"] = meta_metrics
+        model_objs["Meta-Ensemble"] = meta_model
+
     except Exception as e:
         logging.critical(f"[{target}] Meta-Ensemble failed: {e}", exc_info=True)
         raise RuntimeError(f"Meta-Ensemble failed for target '{target}'") from e
 
-   # -----------------------------
+    # -----------------------------
     # Step 4: Select best model and save immediately
     # -----------------------------
     try:
         best_name, (best_metrics, best_oof_series) = select_best(
-            {k: (v[0], v[1]) for k, v in results.items() if v[1] is not None}, METRIC
+            {k: (v[0], v[1]) for k, v in results.items() if v[1] is not None},
+            METRIC
         )
     except Exception as e:
         logging.critical(f"[{target}] Best model selection failed: {e}", exc_info=True)
@@ -211,7 +214,8 @@ def _train_for_target(
         else:
             # Non-Keras model
             save_model(target, best_name, best_model_obj, feature_names)
-            logging.info(f"[{target}] Non-Keras model saved to {os.path.join(MODEL_DIR, f'{target}_best_model.pkl')}")
+            logging.info(f"[{target}] Non-Keras model saved to "
+                         f"{os.path.join(MODEL_DIR, f'{target}_best_model.pkl')}")
     except Exception as e:
         logging.error(f"[{target}] Failed to save best model '{best_name}': {e}", exc_info=True)
         raise RuntimeError(f"Failed to save best model for target '{target}'") from e
@@ -219,8 +223,10 @@ def _train_for_target(
     logging.info(f"[{target}] Training complete. Best model: {best_name}")
     logging.info(f"[{target}] Metrics: {best_metrics}")
 
-    return best_name, best_model_obj, best_oof_series, oof_by_model, model_objs, model_objs.get("Meta-Ensemble", None), best_metrics
-
+    return (
+        best_name, best_model_obj, best_oof_series,
+        oof_by_model, model_objs, model_objs.get("Meta-Ensemble", None), best_metrics
+    )
 
 def _train_direct_tree_models(
     X_full: pd.DataFrame, 

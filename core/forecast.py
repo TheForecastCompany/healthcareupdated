@@ -13,7 +13,10 @@ from ..utils.data_prep import add_holiday_feature, _calendar_features
 def forecast_with_saved_models(base_df: pd.DataFrame) -> pd.DataFrame:
     """
     Multi-target forecasting with support for single, hybrid, and meta-ensemble models.
-    Handles meta-packages saved as {'meta_model':..., 'base_model_names':..., 'imputer':...}.
+    Uses load_model(target) -> (model_name, model_obj, features).
+    For meta-ensembles saved as a dict {'base_models': {...}, 'meta_model': ...},
+    we compute base-model predictions first, then feed them to the meta-model.
+    Feature reconstruction (lag/rolling/diff/pct/calendar) is done from history.
     """
     import os
     import numpy as np
@@ -22,7 +25,7 @@ def forecast_with_saved_models(base_df: pd.DataFrame) -> pd.DataFrame:
     from collections import defaultdict
     from pandas.tseries.holiday import USFederalHolidayCalendar
 
-    # -------------------- Metrics Helper --------------------
+    # ---- metrics helper ----
     def evaluate_model(y_true, y_pred) -> dict:
         from sklearn.metrics import r2_score, mean_absolute_error, mean_squared_error
         y_true = np.array(y_true) if isinstance(y_true, (pd.Series, list)) else y_true
@@ -50,7 +53,7 @@ def forecast_with_saved_models(base_df: pd.DataFrame) -> pd.DataFrame:
         except: out["mape"] = np.nan
         return out
 
-    # -------------------- Feature Reconstruction --------------------
+    # ---- helpers for feature reconstruction ----
     holiday_cal = USFederalHolidayCalendar()
     last_forecast_date = base_df.index[-1] + pd.Timedelta(weeks=FORECAST_WEEKS)
     holidays = holiday_cal.holidays(start=base_df.index.min(), end=last_forecast_date)
@@ -68,6 +71,7 @@ def forecast_with_saved_models(base_df: pd.DataFrame) -> pd.DataFrame:
 
     def reconstruct_feature(f: str, target: str, current_date: pd.Timestamp) -> float:
         s = _source_series_for_feature(f, target)
+
         if "lag" in f:
             try: n = int(f.split("lag")[-1])
             except: n = 1
@@ -90,43 +94,7 @@ def forecast_with_saved_models(base_df: pd.DataFrame) -> pd.DataFrame:
             return int(current_date.normalize() in holidays)
         return 0.0
 
-    # -------------------- Safe Predict --------------------
-    def safe_predict(model_name, model_obj, X_input):
-        """Unified predict interface: handles ARIMA/SARIMAX, Prophet, single, hybrid, meta-ensemble."""
-        import numpy as np
-        try:
-            n_steps = max(1, int(X_input.shape[0]))
-            # ARIMA/SARIMAX
-            if hasattr(model_obj, "forecast"):
-                return model_obj.forecast(steps=n_steps)
-            # Prophet
-            if hasattr(model_obj, "predict") and hasattr(model_obj, "history"):
-                future = X_input.copy()
-                if 'ds' not in future.columns:
-                    future['ds'] = pd.date_range(start=model_obj.history['ds'].max() + pd.Timedelta(days=1),
-                                                 periods=n_steps, freq='D')
-                pred_df = model_obj.predict(future)
-                if 'yhat' in pred_df:
-                    return float(pred_df['yhat'].values[-1])
-                return float(pred_df.values.flatten()[-1])
-            # Sklearn/Keras/LSTM
-            if hasattr(model_obj, "predict"):
-                x_input = X_input.to_numpy() if isinstance(X_input, pd.DataFrame) else X_input
-                if len(x_input.shape) == 1:
-                    x_input = x_input.reshape(1, -1)
-                elif len(x_input.shape) == 2 and "lstm" in model_name.lower():
-                    x_input = x_input.reshape((x_input.shape[0], 1, x_input.shape[1]))
-                pred = model_obj.predict(x_input)
-                if isinstance(pred, (np.ndarray, pd.Series)) and pred.size == 1:
-                    return float(pred.flatten()[0])
-                return pred
-            # Fallback
-            return float(model_obj)
-        except Exception as e:
-            logging.warning(f"Prediction failed for {model_name}: {e}")
-            return float(np.nan)
-
-    # -------------------- Main Loop --------------------
+    # ---- main loop ----
     all_forecasts = []
     df = base_df.copy()
     missing_features_summary = defaultdict(set)
@@ -143,13 +111,15 @@ def forecast_with_saved_models(base_df: pd.DataFrame) -> pd.DataFrame:
             try:
                 model_name, model_obj, features = load_model(target)
                 model_store[target] = (model_name, model_obj, features)
-                is_meta = isinstance(model_obj, dict) and "meta_model" in model_obj and "base_model_names" in model_obj
+                is_meta = (
+                    isinstance(model_obj, dict) and ("meta_model" in model_obj or "base_models" in model_obj)
+                ) or ("meta-ensemble" in model_name.lower())
                 (meta_targets if is_meta else single_targets).append(target)
             except FileNotFoundError:
                 logging.error(f"Model file not found for {target}, skipping forecast.")
                 week_forecast[target] = float(df[target].iloc[-1])
 
-        # ---- Single / Hybrid ----
+        # -------- single/hybrid --------
         for target in single_targets:
             try:
                 model_name, model_obj, features = model_store[target]
@@ -158,18 +128,25 @@ def forecast_with_saved_models(base_df: pd.DataFrame) -> pd.DataFrame:
                     if f not in X_target_df.columns:
                         missing_features_summary[target].add(f)
                         X_target_df[f] = reconstruct_feature(f, target, current_date)
-                        if pd.isna(X_target_df[f]):
-                            X_target_df[f] = 0.0
                 X_input = X_target_df[features].iloc[-1:]
-                pred = safe_predict(model_name, model_obj, X_input)
-                week_forecast[target] = float(pred)
+                pred = predict(model_name, model_obj, X_input, expected_features=features)
+                if isinstance(pred, dict):
+                    pred = np.mean([(v.flatten()[0] if hasattr(v, "flatten") else float(v)) for v in pred.values()])
+                elif isinstance(pred, (list, pd.Series, np.ndarray)):
+                    arr = np.array(pred).flatten()
+                    pred = float(arr[-1]) if arr.size > 0 else float(df[target].iloc[-1])
+                elif np.isscalar(pred):
+                    pred = float(pred)
+                else:
+                    pred = float(df[target].iloc[-1])
+                week_forecast[target] = pred
                 metrics = evaluate_model([df[target].iloc[-1]], [pred])
                 logging.info(f"Week {week+1} | Target '{target}' | Metrics: {metrics}")
             except Exception as e:
                 logging.warning(f"Failed to forecast {target} at week {week+1}: {e}")
                 week_forecast[target] = float(df[target].iloc[-1])
 
-        # ---- Meta-Ensemble ----
+        # -------- meta-ensembles --------
         for target in meta_targets:
             try:
                 model_name, model_obj, features = model_store[target]
@@ -178,24 +155,23 @@ def forecast_with_saved_models(base_df: pd.DataFrame) -> pd.DataFrame:
                     if f not in X_target_df.columns:
                         missing_features_summary[target].add(f)
                         X_target_df[f] = reconstruct_feature(f, target, current_date)
-                        if pd.isna(X_target_df[f]):
-                            X_target_df[f] = 0.0
                 X_input = X_target_df[features].iloc[-1:]
 
-                if isinstance(model_obj, dict) and "meta_model" in model_obj and "base_model_names" in model_obj:
+                if isinstance(model_obj, dict) and "meta_model" in model_obj and "base_models" in model_obj:
                     base_preds = []
-                    for base_name in model_obj["base_model_names"]:
-                        base_model = model_obj["base_models"][base_name]
-                        bp = safe_predict(base_name, base_model, X_input)
-                        # If hybrid returns dict, pick first value
-                        if isinstance(bp, dict):
-                            bp_val = list(bp.values())[0]
+                    for base_name, base_model in model_obj["base_models"].items():
+                        bp = predict(base_name, base_model, X_input, expected_features=features)
+                        if isinstance(bp, (list, pd.Series, np.ndarray)):
+                            arr = np.array(bp).flatten()
+                            bp_val = float(arr[-1]) if arr.size > 0 else float(df[target].iloc[-1])
+                        elif np.isscalar(bp):
+                            bp_val = float(bp)
                         else:
-                            bp_val = bp
-                        base_preds.append(float(bp_val))
-                    meta_in = model_obj["imputer"].transform([base_preds])
+                            bp_val = float(df[target].iloc[-1])
+                        base_preds.append(bp_val)
+                    meta_in = np.array([base_preds], dtype=float)
                     meta_pred = model_obj["meta_model"].predict(meta_in)
-                    pred = float(np.array(meta_pred).flatten()[0])
+                    pred = float(meta_pred[0]) if hasattr(meta_pred, "__getitem__") else float(meta_pred)
                 else:
                     logging.warning(f"[{target}] Meta-ensemble model not structured as expected, fallback used.")
                     pred = float(df[target].iloc[-1])
@@ -211,7 +187,6 @@ def forecast_with_saved_models(base_df: pd.DataFrame) -> pd.DataFrame:
         week_forecast["date"] = current_date
         all_forecasts.append(week_forecast)
 
-    # ---- Save Forecasts ----
     forecast_df = pd.DataFrame(all_forecasts).set_index("date")
     os.makedirs(MODEL_DIR, exist_ok=True)
     out_path = os.path.join(MODEL_DIR, "next_forecasts_all_targets.csv")
@@ -223,4 +198,3 @@ def forecast_with_saved_models(base_df: pd.DataFrame) -> pd.DataFrame:
             logging.info(f"Target '{target}' had missing features reconstructed: {sorted(feats)}")
 
     return forecast_df
-
