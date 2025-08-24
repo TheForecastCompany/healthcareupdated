@@ -6,11 +6,13 @@ from ..utils.save_load import is_hybrid, predict as unified_predict
 
 logging.basicConfig(level=logging.DEBUG, format="%(asctime)s - %(levelname)s - %(message)s")
 
-def build_best_models(trained_models: dict[str, dict], 
-                      oof_predictions: dict[str, tuple[pd.Series, pd.Series]]) -> dict:
+def build_best_models(
+    trained_models: dict[str, dict],
+    oof_predictions: dict[str, dict]
+) -> dict:
     """
-    Build a standardized best_models dict compatible with forecast_next_n_weeks.
-
+    Build a standardized best_models dict compatible with forecast_with_saved_models.
+    
     Parameters
     ----------
     trained_models : dict
@@ -25,6 +27,7 @@ def build_best_models(trained_models: dict[str, dict],
     -------
     best_models : dict
         Dictionary: {target: (model_name, model_obj, feature_list)}
+        Meta-ensembles are stored as a dict: {"meta_model": ..., "base_models": {...}}
     """
     best_models = {}
 
@@ -57,8 +60,12 @@ def build_best_models(trained_models: dict[str, dict],
 
             if metric_val > best_metric:
                 best_metric = metric_val
-                features = getattr(model_obj, "feature_names_in_", None)
-                features = list(features) if features is not None else []
+                # Handle meta-ensemble features
+                if isinstance(model_obj, dict) and "meta_model" in model_obj:
+                    features = []  # Meta-ensemble may not have standard features
+                else:
+                    features = getattr(model_obj, "feature_names_in_", None)
+                    features = list(features) if features is not None else []
                 best_model_tuple = (model_name, model_obj, features)
 
         if best_model_tuple is not None:

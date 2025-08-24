@@ -17,6 +17,12 @@ def run_meta_ensemble(oof_preds_by_model: dict[str, pd.Series], oof_true: pd.Ser
     """
     Train a meta-ensemble using HistGradientBoostingRegressor on OOF predictions from base models.
     Validates inputs, handles NaNs, and ensures finite predictions with robust index alignment.
+
+    Returns:
+        metrics: dict of evaluation metrics
+        meta_preds: pd.Series of meta predictions on OOF
+        meta_package: dict containing the meta-model, base model names, and imputer
+        common_idx: pd.Index of aligned samples
     """
     if not oof_preds_by_model or not isinstance(oof_true, pd.Series):
         logging.error("Invalid input: oof_preds_by_model is empty or oof_true is not a Series")
@@ -63,17 +69,25 @@ def run_meta_ensemble(oof_preds_by_model: dict[str, pd.Series], oof_true: pd.Ser
         meta_model.fit(X, y)
         meta_preds = pd.Series(meta_model.predict(X), index=common_idx, name="meta_pred")
         logging.debug(f"Meta-model predictions shape: {meta_preds.shape}")
+
+        # Wrap with metadata so we can reconstruct later
+        meta_package = {
+            "meta_model": meta_model,
+            "base_model_names": list(oof_preds_by_model.keys()),
+            "imputer": imputer,
+        }
+
     except Exception as e:
         logging.error(f"Meta-model training failed: {e}")
         mean_value = np.nanmean(y) if np.isfinite(np.nanmean(y)) else 0.0
         meta_preds = pd.Series(np.full(len(common_idx), mean_value), index=common_idx, name="meta_pred")
-        meta_model = None
+        meta_package = None
 
     # Evaluate metrics
     metrics = evaluate_model(y, meta_preds.values)
     logging.debug(f"Meta-ensemble metrics: {metrics}")
 
-    return metrics, meta_preds, meta_model, common_idx
+    return metrics, meta_preds, meta_package, common_idx
 
 
 def select_best(results_dict: dict, target: str, save_dir: str = MODEL_DIR):
@@ -81,7 +95,7 @@ def select_best(results_dict: dict, target: str, save_dir: str = MODEL_DIR):
     Pick the best model for a given target based on METRIC from config.py and save it.
 
     Args:
-        results_dict: dict mapping model_name -> (metrics, preds, model, ...)
+        results_dict: dict mapping model_name -> (metrics, preds, model_or_package, ...)
         target: str, the target column (e.g., 'arrivals')
         save_dir: str, directory to save .pkl models
     Returns:
@@ -110,12 +124,17 @@ def select_best(results_dict: dict, target: str, save_dir: str = MODEL_DIR):
         best_val = best_result[0][METRIC]
         logging.debug(f"[{target}] Best model: {best_model_name} ({METRIC}={best_val:.4f})")
 
-        # Save the model
+        # Save the model (wrapper if meta, raw otherwise)
         model_obj = best_result[2] if len(best_result) >= 3 else None
         if model_obj is not None:
             os.makedirs(save_dir, exist_ok=True)
             filepath = os.path.join(save_dir, f"{target}_best_model_{best_model_name}.pkl")
-            joblib.dump(model_obj, filepath)
+
+            if best_model_name == "meta":
+                joblib.dump(model_obj, filepath)  # model_obj is already a dict wrapper
+            else:
+                joblib.dump(model_obj, filepath)
+
             logging.info(f"[{target}] Saved best model '{best_model_name}' → {filepath}")
 
         return best_model_name, best_result

@@ -20,6 +20,7 @@ def _safe_exog_for_sarimax(df: pd.DataFrame, features: list[str]) -> pd.DataFram
     if not features:
         logging.warning("No features provided for SARIMAX exogenous variables")
         return None
+    
     exog_cols = [
         c for c in features
         if c.startswith("exog_") or "holiday" in c.lower() or "trend" in c.lower()
@@ -27,6 +28,7 @@ def _safe_exog_for_sarimax(df: pd.DataFrame, features: list[str]) -> pd.DataFram
     if not exog_cols:
         logging.warning("No valid exogenous columns found (exog_*, holiday, trend)")
         return None
+    
     try:
         ex = df.reindex(columns=exog_cols)
         if ex.empty:
@@ -44,54 +46,62 @@ def _safe_exog_for_sarimax(df: pd.DataFrame, features: list[str]) -> pd.DataFram
 def run_sarimax(train_df: pd.DataFrame, test_df: pd.DataFrame, features: list[str], target: str):
     """SARIMAX with safe exogenous filtering, caching, and stability checks."""
     metadata = {}
-    
-    # Validate inputs
+
+    # Validate
     if not isinstance(train_df, pd.DataFrame) or not isinstance(test_df, pd.DataFrame):
         raise ValueError("train_df and test_df must be pandas DataFrames")
     if target not in train_df.columns or target not in test_df.columns:
         raise ValueError(f"Target {target} not found in train_df or test_df")
 
+    # Features check
     missing_features = [f for f in features if f not in train_df.columns or f not in test_df.columns]
     if missing_features:
         raise ValueError(f"Features {missing_features} not found in train_df or test_df")
 
-    train_df = train_df.reindex(index=train_df.index.sort_values())
-    test_df = test_df.reindex(index=test_df.index.sort_values())
+    train_df = train_df.sort_index()
+    test_df = test_df.sort_index()
 
-    # --- inside run_sarimax ---
-    # Detect seasonality with dynamic cap
+    # --- Detect seasonality ---
     try:
         m = detect_seasonal_period(train_df[target])
-        # cap at 1/3 of series length, at least 2
         m_cap = max(2, len(train_df) // 3)
         m = min(m, m_cap)
         seasonal_flag = (m > 1) and (len(train_df) >= 2 * m)
-    except:
-        m = 1
-        seasonal_flag = False
+    except Exception:
+        m, seasonal_flag = 1, False
 
-
-
-    # Prepare exogenous variables
+    # --- Safe exogenous handling ---
     exog_train = _safe_exog_for_sarimax(train_df, features)
     exog_test = _safe_exog_for_sarimax(test_df, features)
+
     if exog_train is not None and exog_test is not None:
-        missing_cols = set(exog_train.columns) - set(exog_test.columns)
-        if missing_cols:
-            raise ValueError(f"Exogenous columns mismatch: {missing_cols}")
+        # Align columns
+        if not exog_train.columns.equals(exog_test.columns):
+            logging.warning(
+                f"[{target}] Exogenous mismatch: "
+                f"train={list(exog_train.columns)}, test={list(exog_test.columns)}"
+            )
+            common_cols = exog_train.columns.intersection(exog_test.columns)
+            if common_cols.empty:
+                logging.error(f"[{target}] No overlapping exogenous features. Dropping exog.")
+                exog_train, exog_test = None, None
+            else:
+                exog_train = exog_train.reindex(columns=common_cols, fill_value=0.0)
+                exog_test = exog_test.reindex(columns=common_cols, fill_value=0.0)
 
     y_train = train_df[target].dropna()
     if exog_train is not None:
         exog_train = exog_train.loc[y_train.index]
 
-    # Get SARIMAX params
+    # --- Small data fallback ---
     if len(y_train) < 3:
         order, seasonal_order = (1, 0, 0), (0, 0, 0, 0)
         preds = pd.Series(np.full(len(test_df), y_train.mean()), index=test_df.index)
-        metadata = {"order": order, "seasonal_order": seasonal_order}
+        metadata = {"order": order, "seasonal_order": seasonal_order, "note": "fallback"}
         return None, preds, metadata
 
-    elif target in sarimax_params_cache:
+    # --- Param selection ---
+    if target in sarimax_params_cache:
         order, seasonal_order = sarimax_params_cache[target]
     else:
         try:
@@ -100,6 +110,8 @@ def run_sarimax(train_df: pd.DataFrame, test_df: pd.DataFrame, features: list[st
                 X=exog_train,
                 seasonal=seasonal_flag,
                 m=m if seasonal_flag else 1,
+                max_p=2, max_q=2, max_d=1,
+                max_P=1, max_Q=1, max_D=1,
                 suppress_warnings=True,
                 stepwise=True,
                 error_action="ignore",
@@ -107,12 +119,13 @@ def run_sarimax(train_df: pd.DataFrame, test_df: pd.DataFrame, features: list[st
             order = auto_model.order
             seasonal_order = auto_model.seasonal_order if getattr(auto_model, "seasonal", False) else (0, 0, 0, 0)
             sarimax_params_cache[target] = (order, seasonal_order)
-        except:
+        except Exception as e:
+            logging.error(f"[{target}] auto_arima failed: {e}")
             order, seasonal_order = (1, 0, 0), (0, 0, 0, 0)
 
     metadata = {"order": order, "seasonal_order": seasonal_order}
 
-    # Fit SARIMAX
+    # --- Fit model ---
     try:
         model = SARIMAX(
             y_train,
@@ -122,20 +135,26 @@ def run_sarimax(train_df: pd.DataFrame, test_df: pd.DataFrame, features: list[st
             enforce_stationarity=False,
             enforce_invertibility=False,
         ).fit(disp=False)
-    except:
+    except Exception as e:
+        logging.error(f"[{target}] SARIMAX fit failed: {e}")
         preds = pd.Series(np.full(len(test_df), y_train.mean()), index=test_df.index)
+        metadata["note"] = "fit_failed"
         return None, preds, metadata
 
-    # Forecast
+    # --- Forecast ---
     try:
         sarimax_forecast = model.get_forecast(steps=len(test_df), exog=exog_test)
         preds = pd.Series(sarimax_forecast.predicted_mean, index=test_df.index)
-    except:
+    except Exception as e:
+        logging.error(f"[{target}] Forecast failed: {e}")
         preds = pd.Series(np.full(len(test_df), y_train.mean()), index=test_df.index)
+        metadata["note"] = "forecast_failed"
 
-    preds = preds.clip(lower=0, upper=(train_df[target].max() * 1.5 if train_df[target].max() > 0 else 1.0))
+    preds = preds.clip(
+        lower=0,
+        upper=(train_df[target].max() * 1.5 if train_df[target].max() > 0 else 1.0)
+    )
     return model, preds, metadata
-
 
 def run_arima(train_df: pd.DataFrame, test_df: pd.DataFrame, features: list[str], target: str):
     """True ARIMA with exogenous regressors, no seasonal components."""

@@ -12,164 +12,215 @@ from ..utils.data_prep import add_holiday_feature, _calendar_features
 
 def forecast_with_saved_models(base_df: pd.DataFrame) -> pd.DataFrame:
     """
-    Generate multi-target forecasts using saved models for FORECAST_WEEKS,
-    with automatic reconstruction of missing calendar/lag features.
-    Computes metrics safely for each forecast step.
-    Saves the result to MODEL_DIR.
+    Multi-target forecasting with support for single, hybrid, and meta-ensemble models.
+    Handles meta-packages saved as {'meta_model':..., 'base_model_names':..., 'imputer':...}.
     """
+    import os
+    import numpy as np
+    import pandas as pd
+    import logging
+    from collections import defaultdict
+    from pandas.tseries.holiday import USFederalHolidayCalendar
+
+    # -------------------- Metrics Helper --------------------
     def evaluate_model(y_true, y_pred) -> dict:
-        """Safe regression metrics, handles dict/array/Series predictions."""
         from sklearn.metrics import r2_score, mean_absolute_error, mean_squared_error
-
-        # Flatten dict predictions
-        if isinstance(y_pred, dict):
-            try:
-                pred_values = [v.flatten()[0] if hasattr(v, "flatten") else v for v in y_pred.values()]
-                y_pred = float(np.mean(pred_values))
-            except Exception:
-                y_pred = np.nan
-
-        # Convert to arrays
         y_true = np.array(y_true) if isinstance(y_true, (pd.Series, list)) else y_true
         y_pred = np.array(y_pred) if isinstance(y_pred, (pd.Series, list)) else y_pred
-
-        # Broadcast scalar predictions
         if np.isscalar(y_pred):
             y_pred = np.full_like(y_true, fill_value=y_pred, dtype=float)
-
-        # Mask NaNs/Infs
         mask = np.isfinite(y_true) & np.isfinite(y_pred)
         if not np.any(mask):
             return {"r2": np.nan, "mae": np.nan, "rmse": np.nan, "corr": np.nan, "mape": np.nan}
-
-        y_true_clean = y_true[mask]
-        y_pred_clean = y_pred[mask]
-
-        # Impute remaining NaNs/Infs
+        y_true_clean, y_pred_clean = y_true[mask], y_pred[mask]
         y_true = np.where(np.isfinite(y_true), y_true, float(np.mean(y_true_clean)))
         y_pred = np.where(np.isfinite(y_pred), y_pred, float(np.mean(y_pred_clean)))
-
-        metrics = {}
-        try: metrics["r2"] = r2_score(y_true, y_pred) if np.std(y_true) > 1e-8 and np.std(y_pred) > 1e-8 else np.nan
-        except: metrics["r2"] = np.nan
-        try: metrics["mae"] = mean_absolute_error(y_true, y_pred)
-        except: metrics["mae"] = np.nan
-        try: metrics["rmse"] = np.sqrt(mean_squared_error(y_true, y_pred))
-        except: metrics["rmse"] = np.nan
-        try: metrics["corr"] = np.corrcoef(y_true, y_pred)[0,1] if np.std(y_true) > 1e-8 and np.std(y_pred) > 1e-8 else np.nan
-        except: metrics["corr"] = np.nan
+        out = {}
+        try: out["r2"] = r2_score(y_true, y_pred) if np.std(y_true) > 1e-8 and np.std(y_pred) > 1e-8 else np.nan
+        except: out["r2"] = np.nan
+        try: out["mae"] = mean_absolute_error(y_true, y_pred)
+        except: out["mae"] = np.nan
+        try: out["rmse"] = np.sqrt(mean_squared_error(y_true, y_pred))
+        except: out["rmse"] = np.nan
+        try: out["corr"] = np.corrcoef(y_true, y_pred)[0, 1] if np.std(y_true) > 1e-8 and np.std(y_pred) > 1e-8 else np.nan
+        except: out["corr"] = np.nan
         try:
-            nonzero_mask = np.abs(y_true) > 1e-8
-            metrics["mape"] = np.mean(np.abs((y_true[nonzero_mask] - y_pred[nonzero_mask])/y_true[nonzero_mask]))*100 if np.any(nonzero_mask) else np.nan
-        except: metrics["mape"] = np.nan
+            nz = np.abs(y_true) > 1e-8
+            out["mape"] = np.mean(np.abs((y_true[nz] - y_pred[nz]) / y_true[nz])) * 100 if np.any(nz) else np.nan
+        except: out["mape"] = np.nan
+        return out
 
-        return metrics
+    # -------------------- Feature Reconstruction --------------------
+    holiday_cal = USFederalHolidayCalendar()
+    last_forecast_date = base_df.index[-1] + pd.Timedelta(weeks=FORECAST_WEEKS)
+    holidays = holiday_cal.holidays(start=base_df.index.min(), end=last_forecast_date)
 
+    def _source_series_for_feature(f: str, default_target: str) -> pd.Series:
+        if f.startswith("exog_"):
+            parts = f.split("_")
+            if len(parts) >= 2:
+                col = parts[1]
+                if col in df.columns:
+                    return df[col]
+                if col in TARGET_COLUMNS:
+                    return df[col]
+        return df[default_target]
+
+    def reconstruct_feature(f: str, target: str, current_date: pd.Timestamp) -> float:
+        s = _source_series_for_feature(f, target)
+        if "lag" in f:
+            try: n = int(f.split("lag")[-1])
+            except: n = 1
+            return s.shift(n).iloc[-1] if len(s) > n else 0.0
+        if "rollmean" in f or "rollstd" in f:
+            try: window = int(f.split("_")[-1])
+            except: window = 4
+            base = s.shift(1)
+            return (base.rolling(window).mean().iloc[-1] if "mean" in f else
+                    base.rolling(window).std().iloc[-1]) if len(base) >= window else 0.0
+        if "diff" in f:
+            return s.diff(1).iloc[-1] if len(s) > 1 else 0.0
+        if "pct" in f:
+            return s.pct_change(1).iloc[-1] if len(s) > 1 else 0.0
+        if f == "exog_week":
+            return (current_date.isocalendar().week - 1) % 52 + 1
+        if f == "exog_month":
+            return current_date.month
+        if f == "is_holiday":
+            return int(current_date.normalize() in holidays)
+        return 0.0
+
+    # -------------------- Safe Predict --------------------
+    def safe_predict(model_name, model_obj, X_input):
+        """Unified predict interface: handles ARIMA/SARIMAX, Prophet, single, hybrid, meta-ensemble."""
+        import numpy as np
+        try:
+            n_steps = max(1, int(X_input.shape[0]))
+            # ARIMA/SARIMAX
+            if hasattr(model_obj, "forecast"):
+                return model_obj.forecast(steps=n_steps)
+            # Prophet
+            if hasattr(model_obj, "predict") and hasattr(model_obj, "history"):
+                future = X_input.copy()
+                if 'ds' not in future.columns:
+                    future['ds'] = pd.date_range(start=model_obj.history['ds'].max() + pd.Timedelta(days=1),
+                                                 periods=n_steps, freq='D')
+                pred_df = model_obj.predict(future)
+                if 'yhat' in pred_df:
+                    return float(pred_df['yhat'].values[-1])
+                return float(pred_df.values.flatten()[-1])
+            # Sklearn/Keras/LSTM
+            if hasattr(model_obj, "predict"):
+                x_input = X_input.to_numpy() if isinstance(X_input, pd.DataFrame) else X_input
+                if len(x_input.shape) == 1:
+                    x_input = x_input.reshape(1, -1)
+                elif len(x_input.shape) == 2 and "lstm" in model_name.lower():
+                    x_input = x_input.reshape((x_input.shape[0], 1, x_input.shape[1]))
+                pred = model_obj.predict(x_input)
+                if isinstance(pred, (np.ndarray, pd.Series)) and pred.size == 1:
+                    return float(pred.flatten()[0])
+                return pred
+            # Fallback
+            return float(model_obj)
+        except Exception as e:
+            logging.warning(f"Prediction failed for {model_name}: {e}")
+            return float(np.nan)
+
+    # -------------------- Main Loop --------------------
     all_forecasts = []
     df = base_df.copy()
     missing_features_summary = defaultdict(set)
 
     for week in range(FORECAST_WEEKS):
         week_forecast = {}
+        X_next, _, _, _, _ = create_features_combined(df, df.iloc[[-1]], targets=TARGET_COLUMNS)
+        current_date = df.index[-1] + pd.Timedelta(weeks=1)
 
-        # Generate features for the next week
-        X_next, _, _, _, feature_names = create_features_combined(
-            df, df.iloc[[-1]], targets=TARGET_COLUMNS
-        )
-
+        # Load models
+        model_store = {}
+        single_targets, meta_targets = [], []
         for target in TARGET_COLUMNS:
             try:
                 model_name, model_obj, features = load_model(target)
+                model_store[target] = (model_name, model_obj, features)
+                is_meta = isinstance(model_obj, dict) and "meta_model" in model_obj and "base_model_names" in model_obj
+                (meta_targets if is_meta else single_targets).append(target)
+            except FileNotFoundError:
+                logging.error(f"Model file not found for {target}, skipping forecast.")
+                week_forecast[target] = float(df[target].iloc[-1])
 
-                # -----------------------------
-                # Align features & auto-generate missing
-                # -----------------------------
+        # ---- Single / Hybrid ----
+        for target in single_targets:
+            try:
+                model_name, model_obj, features = model_store[target]
                 X_target_df = X_next.copy()
-                
-                # Reconstruct missing features if possible
                 for f in features:
                     if f not in X_target_df.columns:
                         missing_features_summary[target].add(f)
-
-                        # Reconstruct lags: 'exog_<target>_lagN'
-                        if f.startswith(f"exog_{target}_lag"):
-                            lag_n = int(f.split("lag")[-1])
-                            X_target_df[f] = df[target].shift(lag_n).iloc[-1]
-                        
-                        # Reconstruct rolling: 'rollmean' or 'rollstd'
-                        elif f.startswith(f"exog_{target}_roll"):
-                            window = int(f.split("_")[-1])
-                            if "mean" in f:
-                                X_target_df[f] = df[target].shift(1).rolling(window).mean().iloc[-1]
-                            else:
-                                X_target_df[f] = df[target].shift(1).rolling(window).std().iloc[-1]
-                        
-                        # Reconstruct diff or pct change
-                        elif f.startswith(f"exog_{target}_diff"):
-                            X_target_df[f] = df[target].diff(1).iloc[-1]
-                        elif f.startswith(f"exog_{target}_pct"):
-                            X_target_df[f] = df[target].pct_change(1).iloc[-1]
-                        
-                        # Reconstruct calendar/holiday features
-                        elif f.startswith("exog_") or f == "is_holiday":
-                            cal_features = _calendar_features(pd.DatetimeIndex([df.index[-1] + pd.Timedelta(weeks=1)]))
-                            cal_features = add_holiday_feature(cal_features)
-                            X_target_df[f] = cal_features[f].iloc[-1]
-                        
-                        # Fallback: zero
-                        else:
-                            X_target_df[f] = 0
-
-                # Subset to exactly the features model expects
-                X_target_df = X_target_df[features]
-
-                # Prepare input for predict
-                X_input = X_target_df.iloc[-1:].to_numpy()
-
-                # -----------------------------
-                # Make prediction
-                # -----------------------------
-                pred = predict(model_name, model_obj, X_input, expected_features=features)
-
-                # Hybrid/dict handling
-                if isinstance(pred, dict):
-                    pred = float(np.mean([v.flatten()[0] if hasattr(v, "flatten") else v 
-                                          for v in pred.values()]))
-
-                elif isinstance(pred, (list, pd.Series, np.ndarray)):
-                    pred = float(np.array(pred).flatten()[0])
-
-                week_forecast[target] = pred
-
-                # -----------------------------
-                # Compute metrics for this step
-                # -----------------------------
+                        X_target_df[f] = reconstruct_feature(f, target, current_date)
+                        if pd.isna(X_target_df[f]):
+                            X_target_df[f] = 0.0
+                X_input = X_target_df[features].iloc[-1:]
+                pred = safe_predict(model_name, model_obj, X_input)
+                week_forecast[target] = float(pred)
                 metrics = evaluate_model([df[target].iloc[-1]], [pred])
                 logging.info(f"Week {week+1} | Target '{target}' | Metrics: {metrics}")
-
             except Exception as e:
-                logging.warning(f"Failed to forecast for {target} at week {week+1}: {e}")
-                week_forecast[target] = None
+                logging.warning(f"Failed to forecast {target} at week {week+1}: {e}")
+                week_forecast[target] = float(df[target].iloc[-1])
 
-        # Append forecast to df for next iteration
-        new_index = df.index[-1] + pd.Timedelta(weeks=1)
-        df.loc[new_index] = week_forecast
+        # ---- Meta-Ensemble ----
+        for target in meta_targets:
+            try:
+                model_name, model_obj, features = model_store[target]
+                X_target_df = X_next.copy()
+                for f in features:
+                    if f not in X_target_df.columns:
+                        missing_features_summary[target].add(f)
+                        X_target_df[f] = reconstruct_feature(f, target, current_date)
+                        if pd.isna(X_target_df[f]):
+                            X_target_df[f] = 0.0
+                X_input = X_target_df[features].iloc[-1:]
 
-        # Store the week's forecast
-        week_forecast['date'] = new_index
+                if isinstance(model_obj, dict) and "meta_model" in model_obj and "base_model_names" in model_obj:
+                    base_preds = []
+                    for base_name in model_obj["base_model_names"]:
+                        base_model = model_obj["base_models"][base_name]
+                        bp = safe_predict(base_name, base_model, X_input)
+                        # If hybrid returns dict, pick first value
+                        if isinstance(bp, dict):
+                            bp_val = list(bp.values())[0]
+                        else:
+                            bp_val = bp
+                        base_preds.append(float(bp_val))
+                    meta_in = model_obj["imputer"].transform([base_preds])
+                    meta_pred = model_obj["meta_model"].predict(meta_in)
+                    pred = float(np.array(meta_pred).flatten()[0])
+                else:
+                    logging.warning(f"[{target}] Meta-ensemble model not structured as expected, fallback used.")
+                    pred = float(df[target].iloc[-1])
+
+                week_forecast[target] = pred
+                metrics = evaluate_model([df[target].iloc[-1]], [pred])
+                logging.info(f"Week {week+1} | Meta Target '{target}' | Metrics: {metrics}")
+            except Exception as e:
+                logging.warning(f"Failed to forecast meta target {target} at week {week+1}: {e}")
+                week_forecast[target] = float(df[target].iloc[-1])
+
+        df.loc[current_date] = week_forecast
+        week_forecast["date"] = current_date
         all_forecasts.append(week_forecast)
 
-    forecast_df = pd.DataFrame(all_forecasts).set_index('date')
-
-    # Save CSV
+    # ---- Save Forecasts ----
+    forecast_df = pd.DataFrame(all_forecasts).set_index("date")
     os.makedirs(MODEL_DIR, exist_ok=True)
     out_path = os.path.join(MODEL_DIR, "next_forecasts_all_targets.csv")
     forecast_df.to_csv(out_path)
     logging.info(f"Saved forecast CSV to {out_path}")
 
-    # Log missing features summary
     for target, feats in missing_features_summary.items():
         if feats:
             logging.info(f"Target '{target}' had missing features reconstructed: {sorted(feats)}")
 
     return forecast_df
+

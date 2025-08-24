@@ -57,7 +57,6 @@ MODEL_FUNCS = {
     "LSTM": wrap_lstm,
     "Hybrid_XGB": lambda *a, **k: wrap_hybrid(*a, residual_model="xgb", **k),
     "Hybrid_LGBM": lambda *a, **k: wrap_hybrid(*a, residual_model="lgbm", **k),
-    "Hybrid_HGB": lambda *a, **k: wrap_hybrid(*a, residual_model="hgb", **k),
     "Hybrid_LSTM": lambda *a, **k: wrap_hybrid(*a, residual_model="lstm", **k),
 }
 
@@ -65,7 +64,7 @@ MODEL_FUNCS = {
 def _train_for_target(
     df_numeric: pd.DataFrame,
     target: str,
-    hybrid_residual_models: list[str] = ["hgb", "xgb", "lgbm", "lstm"]
+    hybrid_residual_models: list[str] = ["xgb", "lgbm", "lstm"]
 ):
     logging.info(f"\n=== START TRAINING TARGET: {target} ===")
 
@@ -162,17 +161,26 @@ def _train_for_target(
     # Step 3: Meta-Ensemble
     # -----------------------------
     try:
-        meta_metrics, meta_oof_pred, meta_model, _ = run_meta_ensemble(
-            {k: v[1] for k, v in results.items() if v[1] is not None}, y_full
-        )
-        if meta_oof_pred is None or not np.all(np.isfinite(meta_oof_pred)):
-            mean_val = float(y_full.mean() if np.isfinite(y_full.mean()) else 0.0)
-            meta_oof_pred = pd.Series(np.full(len(y_full), mean_val), index=y_full.index)
-            meta_metrics = {}
-            logging.warning(f"[{target}] Meta-Ensemble produced invalid predictions. Using mean fallback.")
-        results["Meta-Ensemble"] = (meta_metrics, meta_oof_pred, [meta_model])
-        metrics_by_model["Meta-Ensemble"] = meta_metrics
-        model_objs["Meta-Ensemble"] = meta_model
+        base_oof_dict = {k: v[1] for k, v in results.items() if v[1] is not None}
+        if base_oof_dict:
+            meta_metrics, meta_oof_pred, meta_model, _ = run_meta_ensemble(base_oof_dict, y_full)
+            if meta_oof_pred is None or not np.all(np.isfinite(meta_oof_pred)):
+                mean_val = float(y_full.mean() if np.isfinite(y_full.mean()) else 0.0)
+                meta_oof_pred = pd.Series(np.full(len(y_full), mean_val), index=y_full.index)
+                meta_metrics = {}
+                logging.warning(f"[{target}] Meta-Ensemble produced invalid predictions. Using mean fallback.")
+
+            # Wrap meta-ensemble in the forecast-friendly dict
+            meta_package = {
+                "meta_model": meta_model,
+                "base_models": {k: model_objs[k] for k in base_oof_dict.keys()},
+                "imputer": None  # or keep your imputer if you want
+            }
+            results["Meta-Ensemble"] = (meta_metrics, meta_oof_pred, meta_package)
+            metrics_by_model["Meta-Ensemble"] = meta_metrics
+            model_objs["Meta-Ensemble"] = meta_package
+        else:
+            logging.warning(f"[{target}] No valid base models for Meta-Ensemble")
     except Exception as e:
         logging.critical(f"[{target}] Meta-Ensemble failed: {e}", exc_info=True)
         raise RuntimeError(f"Meta-Ensemble failed for target '{target}'") from e
@@ -358,6 +366,12 @@ def main():
             logging.warning("NaNs detected in loaded DataFrame, applying imputation")
             imputer = SimpleImputer(strategy='mean')
             df = pd.DataFrame(imputer.fit_transform(df), columns=df.columns, index=df.index)
+
+        # ---- Drop unwanted features globally ----
+        def drop_unwanted_features(df: pd.DataFrame) -> pd.DataFrame:
+            return df.drop(columns=["exog_dow", "exog_is_weekend"], errors="ignore")
+
+        df = drop_unwanted_features(df)
 
         # -------------------------------
         # Initialize containers

@@ -58,7 +58,16 @@ def wrap_xgboost(train_X, test_X, y_train, y_test, features, target):
 
 
 def wrap_lightgbm(train_X, test_X, y_train, y_test, features, target):
-    model, preds, metadata = run_lightgbm(train_X, test_X, y_train, y_test, features, target)
+    # ----------------- BUILD DATAFRAMES -----------------
+    train_df = train_X.copy()
+    train_df[target] = y_train
+    test_df = test_X.copy()
+    test_df[target] = y_test
+
+    # ----------------- RUN LIGHTGBM -----------------
+    model, preds, metadata = run_lightgbm(train_df, test_df, features, target)
+
+    # ----------------- METADATA AND FEATURE ALIGNMENT -----------------
     if metadata is None:
         metadata = {}
     metadata['features_used'] = features
@@ -66,8 +75,11 @@ def wrap_lightgbm(train_X, test_X, y_train, y_test, features, target):
         test_X = align_forecast_features(test_X, metadata['features_used'])
     except Exception as e:
         logging.warning(f"Feature alignment failed: {e}")
+
+    # ----------------- SAFE PREDICTIONS -----------------
     preds = safe_preds(preds, y_test)
     return model, preds, metadata
+
 
 
 def wrap_lstm(train_X, test_X, y_train, y_test, features, target):

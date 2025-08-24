@@ -56,3 +56,4 @@ def clean_features(df: pd.DataFrame, features: list[str]) -> list[str]:
         logging.info(f"Final feature count after cleaning: {len(valid_features)}")
 
     return valid_features
+

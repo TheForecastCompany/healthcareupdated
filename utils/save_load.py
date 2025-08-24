@@ -122,7 +122,7 @@ def load_model(target: str) -> Tuple[str, Any, list[str]]:
             model = load_model(keras_path)
 
         # Check for critical features
-        critical_features = ['exog_week', 'exog_month', 'exog_dow', 'exog_is_weekend', 'is_holiday']
+        critical_features = ['exog_week', 'exog_month', 'is_holiday']
         missing_features = [f for f in critical_features if f not in payload["features"]]
         if missing_features:
             logging.warning(f"Critical features missing in loaded model for {target}: {missing_features}")
@@ -139,7 +139,10 @@ def is_hybrid(model_name: str) -> bool:
 
 
 def predict(model_name: str, model: Union[Any, dict], X: pd.DataFrame, expected_features: list[str]) -> Any:
-    """Unified predict interface for single, hybrid, and meta-ensemble models, aligning features."""
+    """Unified predict interface for single, hybrid, and meta-ensemble models, aligning features and handling multi-step forecasts."""
+
+    import numpy as np
+    import pandas as pd
 
     # -----------------------------
     # Align features
@@ -159,6 +162,8 @@ def predict(model_name: str, model: Union[Any, dict], X: pd.DataFrame, expected_
                 X[k][f] = 0
             X[k] = X[k][expected_features]
 
+    n_steps = max(1, int(X.shape[0]))  # ensure n_periods is int
+
     # -----------------------------
     # META-ENSEMBLE
     # -----------------------------
@@ -169,16 +174,19 @@ def predict(model_name: str, model: Union[Any, dict], X: pd.DataFrame, expected_
 
         for name, submodel in base_models.items():
             x = X if not isinstance(X, dict) else X.get(name, X)
-            if "xgb" in name.lower():
-                import xgboost as xgb
-                dmatrix = xgb.DMatrix(x)
-                pred = submodel.predict(dmatrix)
+            if hasattr(submodel, "forecast"):  # ARIMA/SARIMAX
+                pred = submodel.forecast(steps=n_steps)
+            elif hasattr(submodel, "predict"):
+                x_input = x.to_numpy() if isinstance(x, pd.DataFrame) else x
+                pred = submodel.predict(x_input)
             else:
-                pred = submodel.predict(x)
+                pred = float(submodel)
+            if isinstance(pred, (np.ndarray, pd.Series)):
+                pred = np.array(pred).flatten()[-1]
             base_preds.append(pred)
 
-        meta_input = np.column_stack(base_preds)
-        return meta_model.predict(meta_input)
+        meta_input = np.array(base_preds).reshape(1, -1)
+        return float(meta_model.predict(meta_input).flatten()[0])
 
     # -----------------------------
     # HYBRID
@@ -187,27 +195,48 @@ def predict(model_name: str, model: Union[Any, dict], X: pd.DataFrame, expected_
         preds = {}
         for name, submodel in model.items():
             x = X if not isinstance(X, dict) else X.get(name, X)
-            preds[name] = submodel.predict(x)
+            if hasattr(submodel, "forecast"):  # ARIMA/SARIMAX
+                pred = submodel.forecast(steps=n_steps)
+            elif hasattr(submodel, "predict"):
+                x_input = x.to_numpy() if isinstance(x, pd.DataFrame) else x
+                pred = submodel.predict(x_input)
+            else:
+                pred = float(submodel)
+            if isinstance(pred, (np.ndarray, pd.Series)):
+                pred = np.array(pred).flatten()[-1]
+            preds[name] = pred
         return preds
 
     # -----------------------------
-    # SINGLE MODEL (Keras / Sklearn)
+    # SINGLE MODEL (Keras / Sklearn / ARIMA / Prophet)
     # -----------------------------
     else:
+        # ARIMA/SARIMAX
+        if hasattr(model, "forecast"):
+            return model.forecast(steps=n_steps)
+
+        # Prophet
+        if hasattr(model, "predict") and hasattr(model, "history"):
+            # Prophet expects a DataFrame with 'ds' column
+            future = X.copy()
+            if 'ds' not in future.columns:
+                future['ds'] = pd.date_range(start=model.history['ds'].max() + pd.Timedelta(days=1), periods=n_steps, freq='D')
+            pred_df = model.predict(future)
+            if 'yhat' in pred_df:
+                return float(pred_df['yhat'].values[-1])
+            return float(pred_df.values.flatten()[-1])
+
+        # Sklearn / Keras / LSTM
         if hasattr(model, "predict"):
-            x_input = X
-            # If DataFrame, convert to numpy
-            if isinstance(x_input, pd.DataFrame):
-                x_input = x_input.to_numpy()
-            # Ensure 2D for Sklearn or 3D for LSTM
+            x_input = X.to_numpy() if isinstance(X, pd.DataFrame) else X
             if len(x_input.shape) == 1:
                 x_input = x_input.reshape(1, -1)
             elif len(x_input.shape) == 2 and "lstm" in model_name.lower():
                 x_input = x_input.reshape((x_input.shape[0], 1, x_input.shape[1]))
             pred = model.predict(x_input)
-            # Flatten to scalar if single value
-            if isinstance(pred, np.ndarray) and pred.size == 1:
+            if isinstance(pred, (np.ndarray, pd.Series)) and pred.size == 1:
                 return float(pred.flatten()[0])
             return pred
-        else:
-            raise ValueError(f"Model {model_name} does not have a predict method.")
+
+        # Fallback scalar
+        return float(model)
