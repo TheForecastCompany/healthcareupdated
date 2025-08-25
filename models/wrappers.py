@@ -7,6 +7,7 @@ from .xgboost_model import run_xgboost
 from .lightgbm_model import run_lightgbm
 from .lstm_model import run_lstm
 from .hybrid_model import run_hybrid_model
+from ..core.meta_ensemble import run_meta_ensemble   # <-- NEW IMPORT
 from ..config import LOOKBACK, LSTM_BATCH, LSTM_EPOCHS
 
 logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -45,7 +46,6 @@ def wrap_sarimax(train_X, test_X, y_train, y_test, features, target):
 
 def wrap_xgboost(train_X, test_X, y_train, y_test, features, target):
     model, preds, metadata = run_xgboost(train_X, test_X, y_train, y_test, features, target)
-    # Ensure features alignment during forecasting
     if metadata is None:
         metadata = {}
     metadata['features_used'] = features
@@ -58,16 +58,9 @@ def wrap_xgboost(train_X, test_X, y_train, y_test, features, target):
 
 
 def wrap_lightgbm(train_X, test_X, y_train, y_test, features, target):
-    # ----------------- BUILD DATAFRAMES -----------------
-    train_df = train_X.copy()
-    train_df[target] = y_train
-    test_df = test_X.copy()
-    test_df[target] = y_test
-
-    # ----------------- RUN LIGHTGBM -----------------
+    train_df = train_X.copy(); train_df[target] = y_train
+    test_df = test_X.copy(); test_df[target] = y_test
     model, preds, metadata = run_lightgbm(train_df, test_df, features, target)
-
-    # ----------------- METADATA AND FEATURE ALIGNMENT -----------------
     if metadata is None:
         metadata = {}
     metadata['features_used'] = features
@@ -75,15 +68,11 @@ def wrap_lightgbm(train_X, test_X, y_train, y_test, features, target):
         test_X = align_forecast_features(test_X, metadata['features_used'])
     except Exception as e:
         logging.warning(f"Feature alignment failed: {e}")
-
-    # ----------------- SAFE PREDICTIONS -----------------
     preds = safe_preds(preds, y_test)
     return model, preds, metadata
 
 
-
 def wrap_lstm(train_X, test_X, y_train, y_test, features, target):
-    # Prepare sequences with LOOKBACK from train for forecasting
     last_train_rows = train_X.tail(LOOKBACK).values
     combined_X = np.vstack([last_train_rows, test_X.values])
     train_X_lstm = np.expand_dims(train_X.values, axis=1)
@@ -92,7 +81,7 @@ def wrap_lstm(train_X, test_X, y_train, y_test, features, target):
         train_X, test_X, features, target,
         train_X_lstm=train_X_lstm, test_X_lstm=test_X_lstm
     )
-    preds = safe_preds(preds[-len(test_X):], y_test)  # only keep forecast length
+    preds = safe_preds(preds[-len(test_X):], y_test)
     return model, preds, {"type": "lstm", "features_used": features}
 
 
@@ -104,9 +93,16 @@ def wrap_hybrid(train_X, test_X, y_train, y_test, features, target, residual_mod
         target=target,
         residual_model=residual_model
     )
-    if isinstance(model_dict, dict):
-        model_obj = model_dict.get("ml_model")
-    else:
-        model_obj = model_dict
+    model_obj = model_dict.get("ml_model") if isinstance(model_dict, dict) else model_dict
     preds = safe_preds(preds, y_test)
     return model_obj, preds, {"residual_model": residual_model, "metrics": metrics or {}, "features_used": features}
+
+
+def wrap_meta(train_X, test_X, y_train, y_test, features, target, base_preds: dict):
+    """
+    Wrapper for new run_meta_ensemble.
+    base_preds: dict of {model_name: OOF predictions series}
+    """
+    metrics, preds, meta_model, idx = run_meta_ensemble(base_preds, y_train)  # <-- matches new file
+    preds = safe_preds(preds, y_test)
+    return {"meta_model": meta_model}, preds, {"metrics": metrics, "features_used": list(base_preds.keys())}

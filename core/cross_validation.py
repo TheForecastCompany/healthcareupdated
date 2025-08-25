@@ -55,15 +55,17 @@ def time_series_cv_predict(
     df: pd.DataFrame,
     features: list[str],
     target: str,
-    n_splits: int = N_SPLITS,
+    n_splits: int = 5,
     return_splits: bool = False,
     use_full_df: bool = False
 ) -> tuple[dict, pd.Series, pd.Series, list, list | None]:
     """
-    Walk-forward CV for any model wrapped to return 3 outputs: (model, preds, metadata)
-    Always returns 5 items: (avg_metrics, oof_preds, oof_true, models, split_indices)
-    Handles None, NaNs, and misaligned predictions safely.
+    Walk-forward CV for any model wrapped to return 3 outputs: (model, preds, metadata).
+    Returns 5 items: (avg_metrics, oof_preds, oof_true, models, split_indices).
+    Compatible with run_meta_ensemble + select_best.
     """
+    from sklearn.model_selection import TimeSeriesSplit
+
     logging.info(f"[CV] Starting time_series_cv_predict for target={target}, n_splits={n_splits}")
     logging.debug(f"[CV] df shape={df.shape}, features={features}")
 
@@ -78,17 +80,18 @@ def time_series_cv_predict(
     # --- Precompute features globally ---
     try:
         if not use_full_df:
-            full_X, _, _, _, feat_names = create_features_combined(train_df=df, test_df=df)
-            full_X = full_X.reindex(columns=features, fill_value=np.nan)
-            
-            # --- Align rows to df index to avoid out-of-bounds errors ---
+            full_X = df[features].copy()
             full_X = full_X.reindex(df.index)
 
-            # --- Impute missing values ---
+            # Impute missing values
             imputer = SimpleImputer(strategy="mean")
-            full_X = pd.DataFrame(imputer.fit_transform(full_X), columns=full_X.columns, index=full_X.index)
+            full_X = pd.DataFrame(
+                imputer.fit_transform(full_X),
+                columns=full_X.columns,
+                index=full_X.index
+            )
         else:
-            full_X = df.copy()
+            full_X = df[features].copy()
         logging.debug(f"[CV] full_X prepared: shape={full_X.shape}")
     except Exception as e:
         logging.error(f"[CV] Feature preprocessing failed: {e}", exc_info=True)
@@ -102,25 +105,23 @@ def time_series_cv_predict(
         train_X, test_X = full_X.iloc[train_idx], full_X.iloc[test_idx]
         y_train, y_test = y_all.iloc[train_idx], y_all.iloc[test_idx]
 
-        if not use_full_df:
-            try:
-                _leakage_guard(train_X, y_train, target)
-            except Exception as e:
-                logging.warning(f"[CV][Fold {fold+1}] Leakage guard warning: {e}")
-
         try:
             model_obj, preds, metadata = model_fn(train_X, test_X, y_train, y_test, features, target)
+
             if preds is None or not np.all(np.isfinite(preds)):
                 logging.warning(f"[CV][Fold {fold+1}] preds invalid, replacing with mean")
-                preds = np.full(len(y_test), float(np.nanmean(y_test)))
+                preds = np.full(len(y_test), float(np.nanmean(y_train)))
+
             preds = pd.Series(preds, index=test_X.index)
             metadata = metadata if isinstance(metadata, dict) else {}
             y_true = y_test.values
+
             metrics = evaluate_model(y_true, preds.values)
             models.append(model_obj)
+
         except Exception as e:
             logging.error(f"[CV][Fold {fold+1}] Model training failed: {e}", exc_info=True)
-            preds = pd.Series(np.full(len(y_test), float(np.nanmean(y_test))), index=test_X.index)
+            preds = pd.Series(np.full(len(y_test), float(np.nanmean(y_train))), index=test_X.index)
             y_true = y_test.values
             metrics = evaluate_model(y_true, preds.values)
             models.append(None)

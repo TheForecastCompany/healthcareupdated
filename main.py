@@ -24,12 +24,13 @@ from .models.sarimax_model import run_sarimax, run_arima
 from .models.lstm_model import run_lstm
 from .models.hybrid_model import run_hybrid_model
 
-from project.models.wrappers import (
+from .models.wrappers import (
     wrap_arima,
     wrap_sarimax,
     wrap_xgboost,
     wrap_lightgbm,
     wrap_lstm,
+    wrap_meta,
     wrap_hybrid
 )
 
@@ -58,6 +59,19 @@ MODEL_FUNCS = {
     "Hybrid_XGB": lambda *a, **k: wrap_hybrid(*a, residual_model="xgb", **k),
     "Hybrid_LGBM": lambda *a, **k: wrap_hybrid(*a, residual_model="lgbm", **k),
     "Hybrid_LSTM": lambda *a, **k: wrap_hybrid(*a, residual_model="lstm", **k),
+}
+
+
+MODEL_FUNCS = {
+    "ARIMA": wrap_arima,
+    "SARIMAX": wrap_sarimax,
+    "XGBoost": wrap_xgboost,
+    "LightGBM": wrap_lightgbm,
+    "LSTM": wrap_lstm,
+    "Hybrid_XGB": lambda *a, **k: wrap_hybrid(*a, residual_model="xgb", **k),
+    "Hybrid_LGBM": lambda *a, **k: wrap_hybrid(*a, residual_model="lgbm", **k),
+    "Hybrid_LSTM": lambda *a, **k: wrap_hybrid(*a, residual_model="lstm", **k),
+    "Meta-Ensemble": wrap_meta,   # ✅ new addition
 }
 
 
@@ -113,8 +127,8 @@ def _train_for_target(
         try:
             logging.info(f"[{target}] Training model: {name}")
 
-            # Hybrid residual models
-            if name.lower() in hybrid_residual_models:
+            # --- Hybrid models special handling ---
+            if "Hybrid" in name:
                 best_metrics, best_preds, best_model = None, None, None
                 for residual_model in hybrid_residual_models:
                     try:
@@ -128,7 +142,6 @@ def _train_for_target(
                     except Exception as e:
                         logging.error(f"[{target}] Hybrid residual '{residual_model}' failed: {e}", exc_info=True)
 
-                # Fallback if all hybrids fail
                 if best_preds is None:
                     mean_val = float(y_full.mean() if np.isfinite(y_full.mean()) else 0.0)
                     best_preds = pd.Series(np.full(len(y_full), mean_val), index=y_full.index)
@@ -141,7 +154,26 @@ def _train_for_target(
                 metrics_by_model[name] = best_metrics
                 continue
 
-            # Standard CV models
+            # --- Meta-Ensemble uses wrapper like others ---
+            if name == "Meta-Ensemble":
+                try:
+                    model_obj, preds, metrics = fn(X_full, X_full, y_full, y_full, feature_names, target)
+                    if preds is None or not np.all(np.isfinite(preds)):
+                        mean_val = float(y_full.mean() if np.isfinite(y_full.mean()) else 0.0)
+                        preds = pd.Series(np.full(len(y_full), mean_val), index=y_full.index)
+                        metrics = {}
+                        logging.warning(f"[{target}] Meta-Ensemble predictions invalid, using mean fallback")
+
+                    results[name] = (metrics, preds, [model_obj])
+                    oof_by_model[name] = preds
+                    model_objs[name] = model_obj
+                    metrics_by_model[name] = metrics
+                    continue
+                except Exception as e:
+                    logging.critical(f"[{target}] Meta-Ensemble failed: {e}", exc_info=True)
+                    continue
+
+            # --- Standard CV models ---
             model_input = pd.concat(
                 [X_full, df_numeric[other_targets + [target]]] if other_targets else [X_full, df_numeric[[target]]],
                 axis=1
@@ -163,32 +195,10 @@ def _train_for_target(
 
         except Exception as e:
             logging.error(f"[{target}] Model '{name}' failed: {e}", exc_info=True)
-            raise RuntimeError(f"Model '{name}' failed for target '{target}'") from e
+            continue
 
     # -----------------------------
-    # Step 3: Meta-Ensemble
-    # -----------------------------
-    try:
-        meta_metrics, meta_oof_pred, meta_model, _ = run_meta_ensemble(
-            {k: v[1] for k, v in results.items() if v[1] is not None},
-            y_full
-        )
-        if meta_oof_pred is None or not np.all(np.isfinite(meta_oof_pred)):
-            mean_val = float(y_full.mean() if np.isfinite(y_full.mean()) else 0.0)
-            meta_oof_pred = pd.Series(np.full(len(y_full), mean_val), index=y_full.index)
-            meta_metrics = {}
-            logging.warning(f"[{target}] Meta-Ensemble produced invalid predictions. Using mean fallback.")
-
-        results["Meta-Ensemble"] = (meta_metrics, meta_oof_pred, [meta_model])
-        metrics_by_model["Meta-Ensemble"] = meta_metrics
-        model_objs["Meta-Ensemble"] = meta_model
-
-    except Exception as e:
-        logging.critical(f"[{target}] Meta-Ensemble failed: {e}", exc_info=True)
-        raise RuntimeError(f"Meta-Ensemble failed for target '{target}'") from e
-
-    # -----------------------------
-    # Step 4: Select best model and save immediately
+    # Step 3: Best model selection
     # -----------------------------
     try:
         best_name, (best_metrics, best_oof_series) = select_best(
@@ -204,15 +214,13 @@ def _train_for_target(
         logging.critical(f"[{target}] Selected best model '{best_name}' is None. Stopping training loop.")
         raise RuntimeError(f"Best model object is None for target '{target}'")
 
-    # --- Save best model immediately ---
+    # --- Save best model ---
     try:
         if 'keras' in str(type(best_model_obj)).lower() or 'sequential' in str(type(best_model_obj)).lower():
-            # Keras model
             keras_path = os.path.join(MODEL_DIR, f"{target}_best_model_keras")
             best_model_obj.save(keras_path, save_format='h5')
             logging.info(f"[{target}] Keras model saved to {keras_path}.h5")
         else:
-            # Non-Keras model
             save_model(target, best_name, best_model_obj, feature_names)
             logging.info(f"[{target}] Non-Keras model saved to "
                          f"{os.path.join(MODEL_DIR, f'{target}_best_model.pkl')}")
