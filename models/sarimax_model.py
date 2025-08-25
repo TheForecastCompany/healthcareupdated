@@ -154,7 +154,11 @@ def run_sarimax(train_df: pd.DataFrame, test_df: pd.DataFrame, features: list[st
         lower=0,
         upper=(train_df[target].max() * 1.5 if train_df[target].max() > 0 else 1.0)
     )
+    # Add base_preds for meta-ensemble
+    metadata["base_preds"] = preds.copy()
+
     return model, preds, metadata
+
 
 def run_arima(train_df: pd.DataFrame, test_df: pd.DataFrame, features: list[str], target: str):
     """True ARIMA with exogenous regressors, no seasonal components."""
@@ -206,5 +210,11 @@ def run_arima(train_df: pd.DataFrame, test_df: pd.DataFrame, features: list[str]
         preds = pd.Series(np.full(len(test_df), train_df[target].mean()), index=test_df.index)
 
     # Clip predictions to reasonable range
-    preds = preds.clip(lower=0, upper=(train_df[target].max() * 1.5 if train_df[target].max() > 0 else 1.0))
+    preds = preds.clip(
+        lower=0, 
+        upper=(train_df[target].max() * 1.5 if train_df[target].max() > 0 else 1.0)
+    )
+    # Add base_preds for meta-ensemble
+    metadata["base_preds"] = preds.copy()
+
     return model, preds, metadata

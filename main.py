@@ -59,18 +59,6 @@ MODEL_FUNCS = {
     "Hybrid_XGB": lambda *a, **k: wrap_hybrid(*a, residual_model="xgb", **k),
     "Hybrid_LGBM": lambda *a, **k: wrap_hybrid(*a, residual_model="lgbm", **k),
     "Hybrid_LSTM": lambda *a, **k: wrap_hybrid(*a, residual_model="lstm", **k),
-}
-
-
-MODEL_FUNCS = {
-    "ARIMA": wrap_arima,
-    "SARIMAX": wrap_sarimax,
-    "XGBoost": wrap_xgboost,
-    "LightGBM": wrap_lightgbm,
-    "LSTM": wrap_lstm,
-    "Hybrid_XGB": lambda *a, **k: wrap_hybrid(*a, residual_model="xgb", **k),
-    "Hybrid_LGBM": lambda *a, **k: wrap_hybrid(*a, residual_model="lgbm", **k),
-    "Hybrid_LSTM": lambda *a, **k: wrap_hybrid(*a, residual_model="lstm", **k),
     "Meta-Ensemble": wrap_meta,   # ✅ new addition
 }
 
@@ -157,17 +145,32 @@ def _train_for_target(
             # --- Meta-Ensemble uses wrapper like others ---
             if name == "Meta-Ensemble":
                 try:
-                    model_obj, preds, metrics = fn(X_full, X_full, y_full, y_full, feature_names, target)
+                    # Collect OOF preds from all non-meta models
+                    base_preds = {
+                        mname: mpreds
+                        for mname, mpreds in oof_by_model.items()
+                        if mname != "Meta-Ensemble"
+                    }
+
+                    if not base_preds:
+                        raise RuntimeError(f"[{target}] No base model predictions available for Meta-Ensemble")
+
+                    model_obj, preds, meta_info = fn(
+                        X_full, X_full, y_full, y_full,
+                        feature_names, target,
+                        base_preds=base_preds
+                    )
+
                     if preds is None or not np.all(np.isfinite(preds)):
                         mean_val = float(y_full.mean() if np.isfinite(y_full.mean()) else 0.0)
                         preds = pd.Series(np.full(len(y_full), mean_val), index=y_full.index)
-                        metrics = {}
+                        meta_info = {}
                         logging.warning(f"[{target}] Meta-Ensemble predictions invalid, using mean fallback")
 
-                    results[name] = (metrics, preds, [model_obj])
+                    results[name] = (meta_info.get("metrics", {}), preds, [model_obj])
                     oof_by_model[name] = preds
                     model_objs[name] = model_obj
-                    metrics_by_model[name] = metrics
+                    metrics_by_model[name] = meta_info.get("metrics", {})
                     continue
                 except Exception as e:
                     logging.critical(f"[{target}] Meta-Ensemble failed: {e}", exc_info=True)
@@ -235,6 +238,7 @@ def _train_for_target(
         best_name, best_model_obj, best_oof_series,
         oof_by_model, model_objs, model_objs.get("Meta-Ensemble", None), best_metrics
     )
+
 
 def _train_direct_tree_models(
     X_full: pd.DataFrame, 

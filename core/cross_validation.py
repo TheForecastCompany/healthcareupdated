@@ -135,7 +135,18 @@ def time_series_cv_predict(
         avg_metrics = {k: float(np.mean([m[k] for m in fold_metrics if m])) for k in fold_metrics[0]}
     except Exception as e:
         logging.error(f"[CV] Metric aggregation failed: {e}", exc_info=True)
-        avg_metrics = {"MAE": 0.0, "RMSE": 0.0, "MAPE%": 0.0}
+        avg_metrics = {"r2": 0.0, "mae": 0.0, "rmse": 0.0, "corr": 0.0, "mape": 0.0}
+
+    # Normalize keys (just in case evaluate_model returns uppercase or symbols)
+    key_map = {
+        "R2": "r2", "r2": "r2",
+        "MAE": "mae", "mae": "mae",
+        "RMSE": "rmse", "rmse": "rmse",
+        "CORR": "corr", "corr": "corr",
+        "MAPE%": "mape", "MAPE": "mape", "mape": "mape"
+    }
+    avg_metrics = {key_map.get(k, k): v for k, v in avg_metrics.items()}
+
 
     oof_preds = pd.concat(oof_pred_series).sort_index()
     oof_true = pd.concat(oof_true_series).sort_index()

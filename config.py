@@ -13,7 +13,7 @@ logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %
 # ----------------------------- CONFIG -----------------------------
 SEED: int = 42
 FREQ: str = os.getenv("FREQ", "W-SUN")  # Weekly frequency, Sunday-aligned
-METRIC: str = os.getenv("METRIC", "mape")
+METRIC: str = os.getenv("METRIC", "r2")
 DATE_COLUMN: str = os.getenv("DATE_COLUMN", "week_start")
 
 # All targets we will forecast

@@ -33,20 +33,26 @@ def run_meta_ensemble(oof_preds_by_model: dict[str, pd.Series], oof_true: pd.Ser
             logging.error(f"OOF predictions for model {name} is not a Series: {type(s)}")
             raise ValueError(f"OOF predictions for {name} must be a pd.Series")
         logging.debug(f"Model '{name}' OOF predictions length: {len(s)} | NaNs: {s.isna().sum()}")
-
+    
     # ------------------ ALIGN INDICES ------------------
     common_idx = oof_true.index
     for s in oof_preds_by_model.values():
         common_idx = common_idx.intersection(s.index)
+
     logging.debug(f"Common index length after intersection: {len(common_idx)}")
     if len(common_idx) == 0:
         logging.error("No overlapping OOF indices across models and true values")
         raise ValueError("No overlapping OOF indices across models and true values")
 
+    # Align all models + y to common_idx (this truncates longer hybrids)
     oof_true = oof_true.loc[common_idx]
     for name in oof_preds_by_model:
-        oof_preds_by_model[name] = oof_preds_by_model[name].loc[common_idx]
-        logging.debug(f"After alignment, model '{name}' length: {len(oof_preds_by_model[name])} | NaNs: {oof_preds_by_model[name].isna().sum()}")
+        oof_preds_by_model[name] = oof_preds_by_model[name].reindex(common_idx).fillna(0.0)
+        logging.debug(
+            f"After alignment, model '{name}' length: {len(oof_preds_by_model[name])} "
+            f"| NaNs: {oof_preds_by_model[name].isna().sum()}"
+    )
+
 
     # ------------------ HANDLE ALL-NaN SERIES ------------------
     for name, s in oof_preds_by_model.items():
@@ -54,6 +60,10 @@ def run_meta_ensemble(oof_preds_by_model: dict[str, pd.Series], oof_true: pd.Ser
             logging.warning(f"[{name}] OOF predictions are all NaN. Replacing with zeros")
             oof_preds_by_model[name] = pd.Series(np.zeros(len(s)), index=s.index)
             logging.debug(f"Model '{name}' series after zero-fill: {oof_preds_by_model[name].head()}")
+
+    # After intersection
+    for name in oof_preds_by_model:
+        oof_preds_by_model[name] = oof_preds_by_model[name].reindex(common_idx).fillna(0.0)
 
     # ------------------ STACK OOF PREDICTIONS ------------------
     X = np.column_stack([s.fillna(s.mean()).values for s in oof_preds_by_model.values()])

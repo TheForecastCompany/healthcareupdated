@@ -6,7 +6,7 @@ from .sarimax_model import run_sarimax, run_arima
 from .xgboost_model import run_xgboost
 from .lightgbm_model import run_lightgbm
 from .lstm_model import run_lstm
-from .hybrid_model import run_hybrid_model
+from .hybrid_model import run_hybrid_model, safe_series
 from ..core.meta_ensemble import run_meta_ensemble   # <-- NEW IMPORT
 from ..config import LOOKBACK, LSTM_BATCH, LSTM_EPOCHS
 
@@ -33,7 +33,11 @@ def wrap_arima(train_X, test_X, y_train, y_test, features, target):
     test_df = test_X.copy(); test_df[target] = y_test
     model, preds, metadata = run_arima(train_df, test_df, features, target)
     preds = safe_preds(preds, y_test)
-    return model, preds, metadata or {}
+    if metadata is None:
+        metadata = {}
+    metadata["base_preds"] = {"arima": preds}
+    metadata["features_used"] = features
+    return model, preds, metadata
 
 
 def wrap_sarimax(train_X, test_X, y_train, y_test, features, target):
@@ -41,7 +45,11 @@ def wrap_sarimax(train_X, test_X, y_train, y_test, features, target):
     test_df = test_X.copy(); test_df[target] = y_test
     model, preds, metadata = run_sarimax(train_df, test_df, features, target)
     preds = safe_preds(preds, y_test)
-    return model, preds, metadata or {}
+    if metadata is None:
+        metadata = {}
+    metadata["base_preds"] = {"sarimax": preds}
+    metadata["features_used"] = features
+    return model, preds, metadata
 
 
 def wrap_xgboost(train_X, test_X, y_train, y_test, features, target):
@@ -54,6 +62,7 @@ def wrap_xgboost(train_X, test_X, y_train, y_test, features, target):
     except Exception as e:
         logging.warning(f"Feature alignment failed: {e}")
     preds = safe_preds(preds, y_test)
+    metadata["base_preds"] = {"xgboost": preds}
     return model, preds, metadata
 
 
@@ -69,40 +78,86 @@ def wrap_lightgbm(train_X, test_X, y_train, y_test, features, target):
     except Exception as e:
         logging.warning(f"Feature alignment failed: {e}")
     preds = safe_preds(preds, y_test)
+    metadata["base_preds"] = {"lightgbm": preds}
     return model, preds, metadata
 
 
 def wrap_lstm(train_X, test_X, y_train, y_test, features, target):
-    last_train_rows = train_X.tail(LOOKBACK).values
-    combined_X = np.vstack([last_train_rows, test_X.values])
-    train_X_lstm = np.expand_dims(train_X.values, axis=1)
-    test_X_lstm = np.expand_dims(combined_X, axis=1)
+    """
+    Wrapper for the robust run_lstm function.
+    Handles safe predictions and metadata formatting.
+    """
+    # Call the new run_lstm function directly
     model, preds, metadata = run_lstm(
-        train_X, test_X, features, target,
-        train_X_lstm=train_X_lstm, test_X_lstm=test_X_lstm
+        train_df=train_X.join(y_train),
+        test_df=test_X.join(y_test),
+        features=features,
+        target=target
     )
+
+    # Ensure predictions match test size and safe values
     preds = safe_preds(preds[-len(test_X):], y_test)
-    return model, preds, {"type": "lstm", "features_used": features}
+
+    # Update metadata
+    metadata_out = {
+        "type": "lstm",
+        "features_used": features,
+        "base_preds": {"lstm": preds}
+    }
+
+    return model, preds, metadata_out
 
 
 def wrap_hybrid(train_X, test_X, y_train, y_test, features, target, residual_model="xgb"):
-    model_dict, preds, metrics = run_hybrid_model(
+    """
+    Wrapper for run_hybrid_model.
+    Ensures safe predictions, aligned metrics, and proper metadata formatting
+    for compatibility with select_best.
+    """
+    # --- Run hybrid ---
+    ml_model, preds, hybrid_metadata = run_hybrid_model(
         train_df=pd.concat([train_X, pd.Series(y_train, index=train_X.index, name=target)], axis=1),
         test_df=pd.concat([test_X, pd.Series(y_test, index=test_X.index, name=target)], axis=1),
         features=features,
         target=target,
         residual_model=residual_model
     )
-    model_obj = model_dict.get("ml_model") if isinstance(model_dict, dict) else model_dict
-    preds = safe_preds(preds, y_test)
-    return model_obj, preds, {"residual_model": residual_model, "metrics": metrics or {}, "features_used": features}
 
+    # --- Ensure predictions are finite and aligned with y_test ---
+    preds = safe_series(preds, y_test.index)
+
+    # --- Extract metrics safely ---
+    metrics = hybrid_metadata.get("metrics", {})
+    # Ensure numeric fallback for missing metrics
+    for k in ["r2", "mae", "rmse", "corr", "mape"]:
+        metrics[k] = float(metrics.get(k, 0.0))
+
+    # --- Package metadata ---
+    metadata_out = {
+        "type": "hybrid",
+        "residual_model": residual_model,
+        "metrics": metrics,
+        "features_used": features,
+        "base_preds": {"hybrid": preds},
+    }
+
+    return ml_model, preds, metadata_out
 
 def wrap_meta(train_X, test_X, y_train, y_test, features, target, base_preds: dict):
     """
-    Wrapper for new run_meta_ensemble.
+    Wrapper for run_meta_ensemble with safe prediction alignment.
     base_preds: dict of {model_name: OOF predictions series}
     """
-    metrics, preds, meta_model, idx = run_meta_ensemble(base_preds, y_train)  # <-- matches new file
-    preds = safe_preds(preds, y_test)
-    return {"meta_model": meta_model}, preds, {"metrics": metrics, "features_used": list(base_preds.keys())}
+    # Run meta-ensemble
+    metrics, meta_preds, meta_model, _ = run_meta_ensemble(base_preds, y_train)
+
+    # Align predictions with y_test and ensure no NaNs
+    meta_preds = safe_preds(meta_preds.reindex(y_test.index, fill_value=0.0), y_test)
+
+    meta_out = {
+        "metrics": metrics,
+        "features_used": list(base_preds.keys())
+    }
+
+    return {"meta_model": meta_model}, meta_preds, meta_out
+

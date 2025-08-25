@@ -115,8 +115,10 @@ def predict(
     model: Union[Any, dict],
     X: pd.DataFrame,
     expected_features: list[str]
-) -> Any:
-    """Unified predict interface (single, hybrid, meta-ensemble)."""
+) -> np.ndarray:
+    """Unified predict interface for single, hybrid, and meta-ensemble models.
+    Always returns a flat numpy array of predictions.
+    """
 
     # -----------------------------
     # Feature Alignment
@@ -140,32 +142,34 @@ def predict(
     if "meta-ensemble" in model_name.lower() and isinstance(model, dict):
         base_models = model.get("base_models", {})
         meta_model = model.get("meta_model", None)
-        base_features = model.get("base_features", {})  # <-- ensure this is set at training
+        base_features = model.get("base_features", {})
 
         base_preds = []
         for name, submodel in base_models.items():
             feats = base_features.get(name, expected_features)
             x_base = X[feats] if isinstance(X, pd.DataFrame) else X.get(name, X)
-            if "xgb" in name.lower():
-                import xgboost as xgb
-                dmatrix = xgb.DMatrix(x_base)
-                pred = submodel.predict(dmatrix)
-            else:
+            try:
                 pred = submodel.predict(x_base)
+            except Exception:
+                import xgboost as xgb
+                pred = submodel.predict(xgb.DMatrix(x_base))
             base_preds.append(np.array(pred).flatten())
 
         meta_input = np.column_stack(base_preds)
-        return meta_model.predict(meta_input)
+        pred = meta_model.predict(meta_input)
+        return np.array(pred).flatten()
 
     # -----------------------------
     # HYBRID
     # -----------------------------
     elif "hybrid" in model_name.lower() and isinstance(model, dict):
-        preds = {}
+        preds = []
         for name, submodel in model.items():
             x_sub = X if isinstance(X, pd.DataFrame) else X.get(name, X)
-            preds[name] = submodel.predict(x_sub)
-        return preds
+            pred = submodel.predict(x_sub)
+            preds.append(np.array(pred).flatten())
+        # Default: average hybrid outputs
+        return np.mean(np.column_stack(preds), axis=1)
 
     # -----------------------------
     # SINGLE MODEL
@@ -178,8 +182,6 @@ def predict(
             elif len(x_input.shape) == 2 and "lstm" in model_name.lower():
                 x_input = x_input.reshape((x_input.shape[0], 1, x_input.shape[1]))
             pred = model.predict(x_input)
-            if isinstance(pred, np.ndarray) and pred.size == 1:
-                return float(pred.flatten()[0])
-            return pred
+            return np.array(pred).flatten()
         else:
             raise ValueError(f"Model {model_name} does not have a predict method.")

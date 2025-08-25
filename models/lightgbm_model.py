@@ -23,10 +23,6 @@ def run_lightgbm(
     Returns: (trained_model, predictions, metadata)
     """
     try:
-        # --- Validate inputs ---
-        if not isinstance(train_df, pd.DataFrame) or not isinstance(test_df, pd.DataFrame):
-            raise ValueError("train_df and test_df must be pandas DataFrames")
-
         train_df = train_df.copy().sort_index()
         test_df = test_df.copy().sort_index()
 
@@ -41,25 +37,35 @@ def run_lightgbm(
             logging.error(f"No usable features found for {target}. Falling back to mean forecast.")
             mean_val = float(train_df[target].mean()) if np.isfinite(train_df[target].mean()) else 0.0
             preds = np.full(len(test_df), mean_val)
-            metadata = {"lower_preds": preds, "upper_preds": preds, "note": "fallback"}
+            metadata = {
+                "lower_preds": preds,
+                "upper_preds": preds,
+                "note": "fallback",
+                "base_preds": {"lgbm": pd.Series(preds, index=test_df.index)}
+            }
             return None, preds, metadata
 
         # --- Extract train/test ---
         X_train, y_train = train_df[available_features].copy(), train_df[target].copy()
         X_test = test_df[available_features].copy()
 
-        # --- Impute ---
+        # --- Impute missing values ---
         imputer = SimpleImputer(strategy="mean")
         X_train = pd.DataFrame(imputer.fit_transform(X_train), columns=available_features, index=X_train.index)
         X_test = pd.DataFrame(imputer.transform(X_test), columns=available_features, index=X_test.index)
         y_train = y_train.replace([np.inf, -np.inf], np.nan).fillna(y_train.mean())
 
-        # --- Fallback for small dataset ---
+        # --- Fallback for very small dataset ---
         if len(X_train) < 5 or y_train.isna().all():
             logging.warning(f"Small training set for {target}. Returning mean prediction.")
             mean_val = float(y_train.mean()) if np.isfinite(y_train.mean()) else 0.0
             preds = np.full(len(X_test), mean_val)
-            metadata = {"lower_preds": preds, "upper_preds": preds, "note": "fallback"}
+            metadata = {
+                "lower_preds": preds,
+                "upper_preds": preds,
+                "note": "fallback",
+                "base_preds": {"lgbm": pd.Series(preds, index=X_test.index)}
+            }
             return None, preds, metadata
 
         # --- Hyperparameter grid ---
@@ -82,10 +88,15 @@ def run_lightgbm(
             logging.error(f"GridSearchCV failed for {target}: {e}")
             mean_val = float(y_train.mean()) if np.isfinite(y_train.mean()) else 0.0
             preds = np.full(len(X_test), mean_val)
-            metadata = {"lower_preds": preds, "upper_preds": preds, "note": "fallback"}
+            metadata = {
+                "lower_preds": preds,
+                "upper_preds": preds,
+                "note": "fallback",
+                "base_preds": {"lgbm": pd.Series(preds, index=X_test.index)}
+            }
             return None, preds, metadata
 
-        # --- Feature alignment (prevent X mismatch) ---
+        # --- Feature alignment ---
         X_test = X_test.reindex(columns=X_train.columns, fill_value=0.0)
 
         # --- Predictions ---
@@ -96,7 +107,7 @@ def run_lightgbm(
             logging.error(f"Prediction failed for {target}: {e}")
             preds = np.full(len(X_test), float(y_train.mean()))
 
-        # --- Quantile bounds (optional) ---
+        # --- Quantile bounds ---
         try:
             lower_model = LGBMRegressor(objective="quantile", alpha=0.05, random_state=SEED, verbose=-1, **grid.best_params_)
             upper_model = LGBMRegressor(objective="quantile", alpha=0.95, random_state=SEED, verbose=-1, **grid.best_params_)
@@ -109,10 +120,12 @@ def run_lightgbm(
             lower_preds = np.full(len(X_test), float(y_train.mean()))
             upper_preds = np.full(len(X_test), float(y_train.mean()))
 
+        # --- Metadata including base_preds for meta-ensemble ---
         metadata = {
             "lower_preds": lower_preds,
             "upper_preds": upper_preds,
-            "note": "success"
+            "note": "success",
+            "base_preds": {"lgbm": pd.Series(preds, index=X_test.index)}
         }
 
         logging.info(f"[{target}] LightGBM model trained and predictions ready.")
@@ -122,5 +135,10 @@ def run_lightgbm(
     except Exception as e:
         logging.error(f"LightGBM model failed for target '{target}': {e}")
         preds = np.full(len(test_df), 0.0)
-        metadata = {"lower_preds": preds, "upper_preds": preds, "note": "failed"}
+        metadata = {
+            "lower_preds": preds,
+            "upper_preds": preds,
+            "note": "failed",
+            "base_preds": {"lgbm": pd.Series(preds, index=test_df.index)}
+        }
         return None, preds, metadata

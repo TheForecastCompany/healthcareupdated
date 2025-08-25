@@ -13,8 +13,9 @@ logging.basicConfig(level=logging.DEBUG, format="%(asctime)s - %(levelname)s - %
 
 def run_xgboost(train_X: pd.DataFrame, test_X: pd.DataFrame,
                 y_train: pd.Series, y_test: pd.Series,
-                features: list[str], target: str):
-    """Train an XGBoost model with robust error handling, avoiding feature mismatch issues."""
+                features: list[str], target: str,
+                base_preds: pd.Series | None = None):
+    """Train an XGBoost model with optional base_preds for stacking."""
     metadata = {}
 
     # ----------------- VALIDATION -----------------
@@ -29,13 +30,26 @@ def run_xgboost(train_X: pd.DataFrame, test_X: pd.DataFrame,
 
     # ----------------- FEATURE CLEANING -----------------
     good_features = clean_features(train_X, features)
+
     if not good_features:
         logging.warning(f"[{target}] No valid features left after cleaning")
         mean_value = float(y_train.mean()) if np.isfinite(y_train.mean()) else 0.0
         metadata = {"used_features": [], "note": "no_valid_features"}
         return None, pd.Series(np.full(len(test_X), mean_value), index=test_X.index), metadata
 
-    # Align feature sets between train/test
+    # ----------------- BASE PREDS -----------------
+    if base_preds is not None:
+        logging.debug(f"[{target}] Adding base_preds to features")
+        # Align index to training/test sets
+        base_train = base_preds.reindex(train_X.index).fillna(0.0)
+        base_test = base_preds.reindex(test_X.index).fillna(0.0)
+        train_X = train_X.copy()
+        test_X = test_X.copy()
+        train_X["base_preds"] = base_train
+        test_X["base_preds"] = base_test
+        good_features = good_features + ["base_preds"]
+
+    # ----------------- ALIGN FEATURE SETS -----------------
     missing_in_train = [f for f in good_features if f not in train_X.columns]
     missing_in_test = [f for f in good_features if f not in test_X.columns]
     if missing_in_train or missing_in_test:
@@ -125,4 +139,3 @@ def run_xgboost(train_X: pd.DataFrame, test_X: pd.DataFrame,
         metadata["note"] = "clipping_failed"
 
     return best_model, preds, metadata
-
