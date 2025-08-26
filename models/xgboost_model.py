@@ -11,12 +11,18 @@ from ..utils.clean import clean_features
 
 logging.basicConfig(level=logging.DEBUG, format="%(asctime)s - %(levelname)s - %(message)s")
 
+
 def run_xgboost(train_X: pd.DataFrame, test_X: pd.DataFrame,
                 y_train: pd.Series, y_test: pd.Series,
                 features: list[str], target: str,
                 base_preds: pd.Series | None = None):
     """Train an XGBoost model with optional base_preds for stacking."""
     metadata = {}
+
+    logging.info(f"[{target}] Starting XGBoost training")
+    logging.debug(f"[{target}] Input shapes: train_X={train_X.shape}, test_X={test_X.shape}, "
+                  f"y_train={y_train.shape}, y_test={y_test.shape}")
+    logging.debug(f"[{target}] Initial features: {features[:10]}{'...' if len(features) > 10 else ''}")
 
     # ----------------- VALIDATION -----------------
     if not isinstance(train_X, pd.DataFrame) or not isinstance(test_X, pd.DataFrame):
@@ -30,6 +36,7 @@ def run_xgboost(train_X: pd.DataFrame, test_X: pd.DataFrame,
 
     # ----------------- FEATURE CLEANING -----------------
     good_features = clean_features(train_X, features)
+    logging.debug(f"[{target}] Features after cleaning: {good_features}")
 
     if not good_features:
         logging.warning(f"[{target}] No valid features left after cleaning")
@@ -40,7 +47,6 @@ def run_xgboost(train_X: pd.DataFrame, test_X: pd.DataFrame,
     # ----------------- BASE PREDS -----------------
     if base_preds is not None:
         logging.debug(f"[{target}] Adding base_preds to features")
-        # Align index to training/test sets
         base_train = base_preds.reindex(train_X.index).fillna(0.0)
         base_test = base_preds.reindex(test_X.index).fillna(0.0)
         train_X = train_X.copy()
@@ -68,6 +74,7 @@ def run_xgboost(train_X: pd.DataFrame, test_X: pd.DataFrame,
         X_train_clean = imputer.fit_transform(train_X[good_features])
         X_test_clean = imputer.transform(test_X[good_features])
         y_train_clean = imputer.fit_transform(y_train.to_frame()).ravel()
+        logging.debug(f"[{target}] Shapes after imputation: X_train={X_train_clean.shape}, X_test={X_test_clean.shape}")
     except Exception as e:
         logging.error(f"[{target}] Imputation failed: {e}")
         mean_value = float(y_train.mean()) if np.isfinite(y_train.mean()) else 0.0
@@ -94,6 +101,7 @@ def run_xgboost(train_X: pd.DataFrame, test_X: pd.DataFrame,
 
     best_model = None
     try:
+        logging.info(f"[{target}] Running GridSearchCV for XGBoost")
         model = XGBRegressor(random_state=SEED, objective="reg:squarederror")
         grid = GridSearchCV(model, params, scoring="r2",
                             cv=min(3, len(X_train_clean)), n_jobs=-1,
@@ -122,6 +130,7 @@ def run_xgboost(train_X: pd.DataFrame, test_X: pd.DataFrame,
     # ----------------- PREDICTION -----------------
     try:
         preds = pd.Series(best_model.predict(X_test_clean), index=test_X.index)
+        logging.debug(f"[{target}] Prediction sample: {preds.head(5).tolist()}")
     except Exception as e:
         logging.error(f"[{target}] Prediction failed: {e}")
         mean_value = float(np.nanmean(y_train_clean)) if np.isfinite(np.nanmean(y_train_clean)) else 0.0
@@ -138,4 +147,8 @@ def run_xgboost(train_X: pd.DataFrame, test_X: pd.DataFrame,
         preds = pd.Series(np.full(len(test_X), mean_value), index=test_X.index)
         metadata["note"] = "clipping_failed"
 
+    logging.info(f"[{target}] XGBoost training complete. "
+                 f"Features used={len(good_features)}, preds length={len(preds)}")
+
     return best_model, preds, metadata
+

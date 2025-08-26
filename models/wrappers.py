@@ -57,11 +57,15 @@ def wrap_xgboost(train_X, test_X, y_train, y_test, features, target):
     if metadata is None:
         metadata = {}
     metadata['features_used'] = features
+    logging.debug(f"wrap_xgboost: test_X columns: {list(test_X.columns)}")
     try:
         test_X = align_forecast_features(test_X, metadata['features_used'])
     except Exception as e:
-        logging.warning(f"Feature alignment failed: {e}")
+        logging.error(f"Feature alignment failed: {e}")
+        raise
+    logging.debug(f"wrap_xgboost: NaNs in test_X: {test_X.isna().sum().sum()}")
     preds = safe_preds(preds, y_test)
+    logging.debug(f"wrap_xgboost: preds sample: {preds.head()}")
     metadata["base_preds"] = {"xgboost": preds}
     return model, preds, metadata
 

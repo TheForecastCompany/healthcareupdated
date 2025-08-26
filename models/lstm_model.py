@@ -135,5 +135,12 @@ def run_lstm(
     preds = np.nan_to_num(preds, nan=float(y_train_raw.mean()))
     metadata["base_preds"]["lstm"] = pd.Series(preds, index=test_df.index)
     logging.info(f"[{target}] LSTM model trained and predictions ready.")
+    logging.debug(
+    f"[{target}] best_preds length={len(metadata['base_preds']['lstm'])}, "
+    f"values={metadata['base_preds']['lstm'].head(10).tolist()}, "
+    f"note={metadata['note']}, "
+    f"used_features={metadata['used_features']}"
+    )
+
 
     return model, preds, metadata

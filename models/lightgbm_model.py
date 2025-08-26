@@ -43,6 +43,7 @@ def run_lightgbm(
                 "note": "fallback",
                 "base_preds": {"lgbm": pd.Series(preds, index=test_df.index)}
             }
+            logging.debug(f"[{target}] Fallback preds length={len(preds)}, sample={preds[:5]}")
             return None, preds, metadata
 
         # --- Extract train/test ---
@@ -66,6 +67,7 @@ def run_lightgbm(
                 "note": "fallback",
                 "base_preds": {"lgbm": pd.Series(preds, index=X_test.index)}
             }
+            logging.debug(f"[{target}] Fallback preds length={len(preds)}, sample={preds[:5]}")
             return None, preds, metadata
 
         # --- Hyperparameter grid ---
@@ -94,6 +96,7 @@ def run_lightgbm(
                 "note": "fallback",
                 "base_preds": {"lgbm": pd.Series(preds, index=X_test.index)}
             }
+            logging.debug(f"[{target}] GridSearch fallback preds length={len(preds)}, sample={preds[:5]}")
             return None, preds, metadata
 
         # --- Feature alignment ---
@@ -129,6 +132,7 @@ def run_lightgbm(
         }
 
         logging.info(f"[{target}] LightGBM model trained and predictions ready.")
+        logging.debug(f"[{target}] LightGBM preds length={len(preds)}, sample={preds[:10]}, note={metadata['note']}, used_features={available_features}")
 
         return best_model, preds, metadata
 
@@ -141,4 +145,5 @@ def run_lightgbm(
             "note": "failed",
             "base_preds": {"lgbm": pd.Series(preds, index=test_df.index)}
         }
+        logging.debug(f"[{target}] Hard failure preds length={len(preds)}, sample={preds[:5]}")
         return None, preds, metadata

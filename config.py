@@ -13,7 +13,7 @@ logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %
 # ----------------------------- CONFIG -----------------------------
 SEED: int = 42
 FREQ: str = os.getenv("FREQ", "W-SUN")  # Weekly frequency, Sunday-aligned
-METRIC: str = os.getenv("METRIC", "r2")
+METRIC: str = os.getenv("METRIC", "mae")
 DATE_COLUMN: str = os.getenv("DATE_COLUMN", "week_start")
 
 # All targets we will forecast
@@ -38,7 +38,7 @@ FEATURE_COUNT: int = 112  # Expected number of features from log
 MODEL_DIR: str = os.getenv("MODEL_DIR", "models/")
 
 # Number of weeks ahead to forecast
-FORECAST_WEEKS: int = 13
+FORECAST_WEEKS: int = 4
 
 # ----------------------------- VALIDATION -----------------------------
 def validate_config():

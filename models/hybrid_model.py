@@ -183,13 +183,13 @@ def run_hybrid_model(
         res_pred = np.zeros(len(test_df))
         try:
             if residual_model.lower() == "xgb":
-                ml_model = XGBRegressor(n_estimators=400, max_depth=6, learning_rate=0.05,
+                ml_model = XGBRegressor(n_estimators=50, max_depth=4, learning_rate=0.05,
                                         subsample=0.9, colsample_bytree=0.9, random_state=42, n_jobs=-1)
                 ml_model.fit(X_train_clean, residuals)
                 res_pred = ml_model.predict(X_test_clean)
 
             elif residual_model.lower() == "lgbm":
-                ml_model = LGBMRegressor(n_estimators=400, learning_rate=0.05, num_leaves=63, random_state=42)
+                ml_model = LGBMRegressor(n_estimators=50, learning_rate=0.05, num_leaves=16, random_state=42)
                 ml_model.fit(X_train_clean, residuals)
                 X_test_aligned = X_test_clean.reindex(columns=ml_model.feature_name_, fill_value=0.0)
                 res_pred = ml_model.predict(X_test_aligned)

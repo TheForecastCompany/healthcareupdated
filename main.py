@@ -89,7 +89,7 @@ def _train_for_target(
             targets=[target]
         )
         X_full = X_full.reindex(columns=feature_names, fill_value=np.nan)
-        X_full = X_full.reindex(df_numeric.index)  # Align rows
+        X_full = X_full.reindex(df_numeric.index)
         y_full = y_full[target].reindex(X_full.index)
 
         if X_full.isna().any().any():
@@ -115,7 +115,7 @@ def _train_for_target(
         try:
             logging.info(f"[{target}] Training model: {name}")
 
-            # --- Hybrid models special handling ---
+            # --- Hybrid models ---
             if "Hybrid" in name:
                 best_metrics, best_preds, best_model = None, None, None
                 for residual_model in hybrid_residual_models:
@@ -137,21 +137,15 @@ def _train_for_target(
                     logging.warning(f"[{target}] All hybrid residual models failed. Using mean fallback.")
 
                 results[name] = (best_metrics, best_preds, [best_model])
-                oof_by_model[name] = best_preds
+                oof_by_model[name] = (y_full, best_preds)   # <<< FIXED: tuple (y_true, y_pred)
                 model_objs[name] = best_model
                 metrics_by_model[name] = best_metrics
                 continue
 
-            # --- Meta-Ensemble uses wrapper like others ---
+            # --- Meta-Ensemble ---
             if name == "Meta-Ensemble":
                 try:
-                    # Collect OOF preds from all non-meta models
-                    base_preds = {
-                        mname: mpreds
-                        for mname, mpreds in oof_by_model.items()
-                        if mname != "Meta-Ensemble"
-                    }
-
+                    base_preds = {mname: mpreds[1] for mname, mpreds in oof_by_model.items() if mname != "Meta-Ensemble"}
                     if not base_preds:
                         raise RuntimeError(f"[{target}] No base model predictions available for Meta-Ensemble")
 
@@ -168,7 +162,7 @@ def _train_for_target(
                         logging.warning(f"[{target}] Meta-Ensemble predictions invalid, using mean fallback")
 
                     results[name] = (meta_info.get("metrics", {}), preds, [model_obj])
-                    oof_by_model[name] = preds
+                    oof_by_model[name] = (y_full, preds)   # <<< FIXED: tuple (y_true, y_pred)
                     model_objs[name] = model_obj
                     metrics_by_model[name] = meta_info.get("metrics", {})
                     continue
@@ -192,7 +186,7 @@ def _train_for_target(
                 logging.warning(f"[{target}] CV predictions invalid, using mean fallback")
 
             results[name] = (avg_metrics, oof_pred, models)
-            oof_by_model[name] = oof_pred
+            oof_by_model[name] = (y_full, oof_pred)   # <<< FIXED: tuple (y_true, y_pred)
             model_objs[name] = models[-1] if models else None
             metrics_by_model[name] = avg_metrics
 
