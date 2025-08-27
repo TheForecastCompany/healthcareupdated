@@ -115,16 +115,14 @@ def is_hybrid(model_name: str) -> bool:
     return "hybrid" in model_name.lower() or "meta-ensemble" in model_name.lower()
 
 
-# ---------------------------
-# Predict Wrapper
-# ---------------------------
 def predict(
     model_name: str,
     model: 'Union[Any, dict]',
     X: 'pd.DataFrame',
     expected_features: list[str]
 ) -> np.ndarray:
-    """Unified predict interface for single, hybrid, and meta-ensemble models.
+    """
+    Unified predict interface for single, hybrid, and meta-ensemble models.
     Always returns a flat numpy array of predictions.
     Adds debug logging and guards against empty predictions and feature mismatch.
     """
@@ -146,7 +144,11 @@ def predict(
                     X[k][f] = 0
             X[k] = X[k][expected_features]
 
-    logging.debug(f"[predict] model_name={model_name}, X shape={getattr(X, 'shape', None)}, expected_features={expected_features}")
+    logging.debug(
+        f"[predict] model_name={model_name}, "
+        f"X shape={getattr(X, 'shape', None)}, "
+        f"expected_features={expected_features}"
+    )
 
     # -----------------------------
     # META-ENSEMBLE
@@ -155,28 +157,33 @@ def predict(
         base_models = model.get("base_models", {})
         meta_model = model.get("meta_model", None)
         base_features = model.get("base_features", {})
-
         base_preds = []
+
         for name, submodel in base_models.items():
             feats = base_features.get(name, expected_features)
             x_base = X[feats] if isinstance(X, pd.DataFrame) else X.get(name, X)
-            logging.debug(f"[predict] Base model '{name}' type: {type(submodel)}, "
+
+            logging.debug(
+                f"[predict] Base model '{name}' type: {type(submodel)}, "
                 f"x_base shape: {getattr(x_base, 'shape', None)}, "
                 f"expected feats: {feats}, "
-                f"x_base columns: {getattr(x_base, 'columns', None)}")
+                f"x_base columns: {getattr(x_base, 'columns', None)}"
+            )
+
             # Check for missing or all-NaN columns
             if isinstance(x_base, pd.DataFrame):
                 nan_cols = x_base.columns[x_base.isna().all()].tolist()
                 if nan_cols:
                     logging.warning(f"[predict] Base model '{name}' x_base has all-NaN columns: {nan_cols}")
-                if x_base.shape[1] == 0:
-                    logging.warning(f"[predict] Base model '{name}' x_base has zero columns, skipping.")
-                    base_preds.append(np.zeros(x_base.shape[0]))
-                    continue
+            if x_base.shape[1] == 0:
+                logging.warning(f"[predict] Base model '{name}' x_base has zero columns, skipping.")
+                base_preds.append(np.zeros(x_base.shape[0]))
+                continue
             if not hasattr(submodel, "predict"):
                 logging.warning(f"[predict] Base model '{name}' has no predict method, skipping.")
                 base_preds.append(np.zeros(x_base.shape[0]))
                 continue
+
             try:
                 pred = submodel.predict(x_base)
             except Exception as e:
@@ -188,13 +195,10 @@ def predict(
                     logging.error(f"[predict] Base model '{name}' xgboost fallback failed: {e2}")
                     base_preds.append(np.zeros(x_base.shape[0]))
                     continue
+
             arr = np.array(pred).flatten()
             logging.debug(f"[predict] Base model '{name}' pred shape: {arr.shape}, values: {arr}")
-            if arr.size > 0:
-                base_preds.append(arr)
-            else:
-                logging.warning(f"[predict] Base model '{name}' produced empty prediction, using zeros.")
-                base_preds.append(np.zeros(x_base.shape[0]))
+            base_preds.append(arr if arr.size > 0 else np.zeros(x_base.shape[0]))
 
         if not base_preds or any(len(bp) == 0 for bp in base_preds):
             logging.warning(f"[predict] No valid base_preds for meta-ensemble '{model_name}', returning zeros.")
@@ -220,27 +224,30 @@ def predict(
     # -----------------------------
     elif "hybrid" in model_name.lower() and isinstance(model, dict):
         preds = []
+
         for name, submodel in model.items():
             x_sub = X if isinstance(X, pd.DataFrame) else X.get(name, X)
             logging.debug(f"[predict] Hybrid submodel '{name}' x_sub shape: {getattr(x_sub, 'shape', None)}")
+
             if not hasattr(submodel, "predict"):
                 logging.warning(f"[predict] Hybrid submodel '{name}' has no predict method, skipping.")
                 preds.append(np.zeros(x_sub.shape[0]))
                 continue
+
             try:
                 pred = submodel.predict(x_sub)
             except Exception as e:
                 logging.warning(f"[predict] Hybrid submodel '{name}' failed: {e}")
                 pred = np.zeros(x_sub.shape[0])
+
             arr = np.array(pred).flatten()
             logging.debug(f"[predict] Hybrid submodel '{name}' pred shape: {arr.shape}, values: {arr}")
-            if arr.size > 0:
-                preds.append(arr)
-            else:
-                preds.append(np.zeros(x_sub.shape[0]))
+            preds.append(arr if arr.size > 0 else np.zeros(x_sub.shape[0]))
+
         if not preds or any(len(p) == 0 for p in preds):
             logging.warning(f"[predict] No valid preds for hybrid '{model_name}', returning zeros.")
             return np.zeros((X.shape[0],))
+
         try:
             result = np.mean(np.column_stack(preds), axis=1)
             logging.debug(f"[predict] Hybrid mean pred shape: {result.shape}, values: {result}")
@@ -255,11 +262,14 @@ def predict(
     else:
         if hasattr(model, "predict"):
             x_input = X.to_numpy() if isinstance(X, pd.DataFrame) else X
+
             if len(x_input.shape) == 1:
                 x_input = x_input.reshape(1, -1)
             elif len(x_input.shape) == 2 and "lstm" in model_name.lower():
                 x_input = x_input.reshape((x_input.shape[0], 1, x_input.shape[1]))
+
             logging.debug(f"[predict] Single model x_input shape: {x_input.shape}")
+
             try:
                 pred = model.predict(x_input)
                 arr = np.array(pred).flatten()

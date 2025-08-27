@@ -19,6 +19,12 @@ def run_meta_ensemble(oof_preds_by_model: dict[str, pd.Series], oof_true: pd.Ser
     Train a meta-ensemble using HistGradientBoostingRegressor on OOF predictions.
     Aligns all predictions using the union of indices to avoid truncation.
     Includes detailed debug logging at each step.
+    Returns:
+        metrics       -> dict of evaluation metrics
+        meta_preds    -> pd.Series of meta-model predictions (aligned to all_idx)
+        meta_model    -> trained HistGradientBoostingRegressor or None (fallback)
+        all_idx       -> pd.Index used for alignment
+        base_preds    -> dict[str, pd.Series] aligned to all_idx (ALWAYS returned)
     """
     logging.debug("Starting run_meta_ensemble...")
     logging.debug(f"Number of base models: {len(oof_preds_by_model)}")
@@ -46,6 +52,7 @@ def run_meta_ensemble(oof_preds_by_model: dict[str, pd.Series], oof_true: pd.Ser
     oof_true = oof_true.reindex(all_idx).fillna(np.nanmean(oof_true))
     
     # Reindex all model predictions to union, fill missing with model mean
+    aligned_preds = {}
     for name in oof_preds_by_model:
         s = oof_preds_by_model[name].reindex(all_idx)
         if s.isna().all():
@@ -53,11 +60,11 @@ def run_meta_ensemble(oof_preds_by_model: dict[str, pd.Series], oof_true: pd.Ser
             s = pd.Series(np.zeros(len(all_idx)), index=all_idx)
         else:
             s = s.fillna(s.mean())
-        oof_preds_by_model[name] = s
+        aligned_preds[name] = s
         logging.debug(f"Model '{name}' aligned length: {len(s)} | NaNs: {s.isna().sum()}")
 
     # ------------------ STACK OOF PREDICTIONS ------------------
-    X = np.column_stack([s.values for s in oof_preds_by_model.values()])
+    X = np.column_stack([s.values for s in aligned_preds.values()])
     y = oof_true.values
     logging.debug(f"Stacked X shape: {X.shape}")
     logging.debug(f"y shape: {y.shape}")
@@ -71,7 +78,7 @@ def run_meta_ensemble(oof_preds_by_model: dict[str, pd.Series], oof_true: pd.Ser
         mean_value = np.nanmean(y) if np.isfinite(np.nanmean(y)) else 0.0
         meta_preds = pd.Series(np.full(len(y), mean_value), index=all_idx, name="meta_pred")
         logging.debug(f"Fallback meta_preds sample: {meta_preds.head()}")
-        return evaluate_model(y, meta_preds.values), meta_preds, None, all_idx
+        return evaluate_model(y, meta_preds.values), meta_preds, None, all_idx, aligned_preds
 
     # ------------------ ENSURE FINITE ------------------
     if not np.all(np.isfinite(X)) or not np.all(np.isfinite(y)):
@@ -99,12 +106,23 @@ def run_meta_ensemble(oof_preds_by_model: dict[str, pd.Series], oof_true: pd.Ser
     metrics = evaluate_model(y, meta_preds.values)
     logging.debug(f"Meta-ensemble metrics: {metrics}")
 
-    return metrics, meta_preds, meta_model, all_idx
+    # ------------------ RETURN INCLUDING BASE PREDS ------------------
+    return metrics, meta_preds, meta_model, all_idx, aligned_preds
+
 
 
 def select_best(results_dict: dict, target: str, save_dir: str = MODEL_DIR):
     """
     Pick the best model for a given target based on METRIC and save it.
+    Supports models with aligned_preds (Meta-Ensemble) or standard models.
+
+    Returns:
+        best_model_name : str
+        best_result_dict: dict with keys:
+            - 'metrics': dict of evaluation metrics
+            - 'oof_pred': pd.Series of predictions
+            - 'model_obj': trained model object or None
+            - 'aligned_preds': dict[str, pd.Series] (for Meta-Ensemble) or None
     """
     if not results_dict:
         logging.error(f"[{target}] results_dict is empty")
@@ -112,7 +130,7 @@ def select_best(results_dict: dict, target: str, save_dir: str = MODEL_DIR):
 
     logging.debug(f"[{target}] Total models in results_dict: {len(results_dict)}")
 
-    # normalize metric keys
+    # Normalize metric keys
     key_map = {
         "R2": "r2", "r2": "r2",
         "MAE": "mae", "mae": "mae",
@@ -124,14 +142,31 @@ def select_best(results_dict: dict, target: str, save_dir: str = MODEL_DIR):
     valid_models = []
     for name, result in results_dict.items():
         try:
-            metrics = result[0]
-            metrics = {key_map.get(k, k): v for k, v in metrics.items()}  # normalize keys
+            # Handle both dict-based and legacy tuple-based results
+            if isinstance(result, dict):
+                metrics = {key_map.get(k, k): v for k, v in result.get("metrics", {}).items()}
+                oof_pred = result.get("oof_pred")
+                model_obj = result.get("model_obj")
+                aligned_preds = result.get("aligned_preds", None)
+            else:
+                # Legacy tuple support (metrics, oof_pred, model_obj, aligned_preds)
+                metrics = {key_map.get(k, k): v for k, v in result[0].items()}
+                oof_pred = result[1] if len(result) > 1 else None
+                model_obj = result[2] if len(result) > 2 else None
+                aligned_preds = result[3] if len(result) > 3 else None
+
             val = metrics.get(METRIC.lower())
             logging.debug(f"[{target}] Checking model '{name}', {METRIC}={val}")
-            if val is not None and np.isfinite(val):
-                valid_models.append((name, (metrics, result[1], result[2] if len(result) > 2 else None)))
-            else:
+            if val is None or not np.isfinite(val):
                 logging.debug(f"[{target}] Skipping {name}, invalid {METRIC}: {val}")
+                continue
+
+            valid_models.append((name, {
+                "metrics": metrics,
+                "oof_pred": oof_pred,
+                "model_obj": model_obj,
+                "aligned_preds": aligned_preds
+            }))
         except Exception as e:
             logging.warning(f"[{target}] Skipping {name}, error checking metrics: {e}", exc_info=True)
 
@@ -139,17 +174,17 @@ def select_best(results_dict: dict, target: str, save_dir: str = MODEL_DIR):
         logging.error(f"[{target}] No models with valid {METRIC}")
         raise ValueError(f"No models with valid {METRIC} for {target}")
 
-    # pick best
+    # Pick best based on METRIC
     if METRIC.lower() in ["r2", "corr"]:
-        best_model_name, best_result = max(valid_models, key=lambda x: x[1][0][METRIC.lower()])
+        best_model_name, best_result_dict = max(valid_models, key=lambda x: x[1]["metrics"][METRIC.lower()])
     else:
-        best_model_name, best_result = min(valid_models, key=lambda x: x[1][0][METRIC.lower()])
+        best_model_name, best_result_dict = min(valid_models, key=lambda x: x[1]["metrics"][METRIC.lower()])
 
-    best_val = best_result[0][METRIC.lower()]
+    best_val = best_result_dict["metrics"][METRIC.lower()]
     logging.debug(f"[{target}] Best model: {best_model_name} ({METRIC}={best_val:.4f})")
 
     # Save model if available
-    model_obj = best_result[2]
+    model_obj = best_result_dict["model_obj"]
     if model_obj is not None:
         try:
             os.makedirs(save_dir, exist_ok=True)
@@ -159,4 +194,6 @@ def select_best(results_dict: dict, target: str, save_dir: str = MODEL_DIR):
         except Exception as e:
             logging.error(f"[{target}] Failed to save model '{best_model_name}': {e}", exc_info=True)
 
-    return best_model_name, (best_result[0], best_result[1])
+    return best_model_name, best_result_dict
+
+

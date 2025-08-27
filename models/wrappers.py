@@ -148,20 +148,21 @@ def wrap_hybrid(train_X, test_X, y_train, y_test, features, target, residual_mod
     return ml_model, preds, metadata_out
 
 def wrap_meta(train_X, test_X, y_train, y_test, features, target, base_preds: dict):
-    """
-    Wrapper for run_meta_ensemble with safe prediction alignment.
-    base_preds: dict of {model_name: OOF predictions series}
-    """
     # Run meta-ensemble
-    metrics, meta_preds, meta_model, _ = run_meta_ensemble(base_preds, y_train)
+    metrics, meta_preds, meta_model, all_idx, aligned_base_preds = run_meta_ensemble(base_preds, y_train)
 
     # Align predictions with y_test and ensure no NaNs
     meta_preds = safe_preds(meta_preds.reindex(y_test.index, fill_value=0.0), y_test)
 
+    # Include base predictions in metadata
     meta_out = {
         "metrics": metrics,
-        "features_used": list(base_preds.keys())
+        "features_used": list(base_preds.keys()),
+        "base_preds": aligned_base_preds
     }
 
-    return {"meta_model": meta_model}, meta_preds, meta_out
+    # Return model dict, predictions, metadata, and optionally the aligned base_preds if needed
+    return {"meta_model": meta_model}, meta_preds, meta_out, all_idx, aligned_base_preds
+
+
 

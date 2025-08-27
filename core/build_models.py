@@ -1,9 +1,10 @@
 def build_best_models(
     trained_models: dict[str, dict],
     oof_predictions: dict[str, dict[str, tuple]]
-) -> dict[str, tuple[str, object, list[str]]]:
+) -> dict[str, dict]:
     """
-    Build a standardized best_models dict compatible with forecast_next_n_weeks.
+    Build a standardized best_models dict compatible with forecast_next_n_weeks,
+    now including base_preds for Meta-Ensemble models.
 
     Parameters
     ----------
@@ -13,18 +14,23 @@ def build_best_models(
 
     oof_predictions : dict
         Dictionary of OOF predictions per model per target, e.g.,
-        {'arrivals': {'Meta-Ensemble': (y_true, y_pred, ...), 'XGB': (y_true, y_pred)}, ...}
+        {'arrivals': {'Meta-Ensemble': (y_true, y_pred, base_preds), 'XGB': (y_true, y_pred)}, ...}
 
     Returns
     -------
     best_models : dict
-        Dictionary: {target: (model_name, model_obj, feature_list)}
+        Dictionary: {target: {
+            'name': str,
+            'model': object,
+            'features': list[str],
+            'base_preds': dict[str, np.ndarray] or None
+        }}
     """
     import logging
     import numpy as np
     import pandas as pd
 
-    best_models: dict[str, tuple[str, object, list[str]]] = {}
+    best_models: dict[str, dict] = {}
 
     for target, models_dict in trained_models.items():
         logging.debug(f"\n=== Processing target: {target} ===")
@@ -32,7 +38,7 @@ def build_best_models(
             logging.warning(f"No OOF predictions for target {target}. Skipping.")
             continue
 
-        best_model_tuple = None
+        best_model_info = None
         best_metric = -np.inf
 
         # Prioritize Meta-Ensemble first
@@ -52,8 +58,9 @@ def build_best_models(
                 if isinstance(oof_entry, tuple):
                     if len(oof_entry) == 2:
                         y_true, y_pred = oof_entry
-                    elif len(oof_entry) >= 2:
-                        y_true, y_pred = oof_entry[0], oof_entry[1]
+                        base_preds = None
+                    elif len(oof_entry) >= 3:
+                        y_true, y_pred, base_preds = oof_entry[0], oof_entry[1], oof_entry[2]
                     else:
                         raise ValueError(f"Unexpected tuple length: {len(oof_entry)}")
                 else:
@@ -76,25 +83,37 @@ def build_best_models(
             except Exception as e:
                 logging.warning(f"Could not compute metric for {target} / {model_name}: {e}")
                 metric_val = -np.inf
+                base_preds = None
 
             if metric_val > best_metric:
                 best_metric = metric_val
                 features = getattr(model_obj, "feature_names_in_", None)
                 features = list(features) if features is not None else []
-                best_model_tuple = (model_name, model_obj, features)
+                best_model_info = {
+                    'name': model_name,
+                    'model': model_obj,
+                    'features': features,
+                    'base_preds': base_preds
+                }
                 logging.debug(f"  New best model: {model_name} (corr={best_metric:.4f})")
 
-        if best_model_tuple is not None:
-            best_models[target] = best_model_tuple
-            logging.info(f"Selected best model for {target}: {best_model_tuple[0]} (corr={best_metric:.4f})")
+        if best_model_info is not None:
+            best_models[target] = best_model_info
+            logging.info(f"Selected best model for {target}: {best_model_info['name']} (corr={best_metric:.4f})")
         else:
             logging.error(f"All models failed for {target}, using fallback.")
-            best_models[target] = ("Fallback", None, [])
+            best_models[target] = {
+                'name': "Fallback",
+                'model': None,
+                'features': [],
+                'base_preds': None
+            }
 
-        logging.debug(f"Best model tuple for {target}: {best_models[target]}")
+        logging.debug(f"Best model info for {target}: {best_models[target]}")
 
     logging.debug(f"\n=== Completed building best_models ===\n{best_models}")
     return best_models
+
 
 
 

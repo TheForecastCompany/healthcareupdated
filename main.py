@@ -136,8 +136,8 @@ def _train_for_target(
                     best_metrics = {}
                     logging.warning(f"[{target}] All hybrid residual models failed. Using mean fallback.")
 
-                results[name] = (best_metrics, best_preds, [best_model])
-                oof_by_model[name] = (y_full, best_preds)   # <<< FIXED: tuple (y_true, y_pred)
+                results[name] = (best_metrics, best_preds, best_model)
+                oof_by_model[name] = (y_full, best_preds)
                 model_objs[name] = best_model
                 metrics_by_model[name] = best_metrics
                 continue
@@ -149,46 +149,37 @@ def _train_for_target(
                     if not base_preds:
                         raise RuntimeError(f"[{target}] No base model predictions available for Meta-Ensemble")
 
-                    model_obj, preds, meta_info = fn(
-                        X_full, X_full, y_full, y_full,
-                        feature_names, target,
-                        base_preds=base_preds
-                    )
+                    metrics, meta_preds, meta_model, all_idx, aligned_preds = run_meta_ensemble(base_preds, y_full)
 
-                    if preds is None or not np.all(np.isfinite(preds)):
-                        mean_val = float(y_full.mean() if np.isfinite(y_full.mean()) else 0.0)
-                        preds = pd.Series(np.full(len(y_full), mean_val), index=y_full.index)
-                        meta_info = {}
-                        logging.warning(f"[{target}] Meta-Ensemble predictions invalid, using mean fallback")
+                    results[name] = (metrics, meta_preds, meta_model)
+                    oof_by_model[name] = (y_full, meta_preds, aligned_preds)
+                    model_objs[name] = meta_model
+                    metrics_by_model[name] = metrics
 
-                    results[name] = (meta_info.get("metrics", {}), preds, [model_obj])
-                    oof_by_model[name] = (y_full, preds)   # <<< FIXED: tuple (y_true, y_pred)
-                    model_objs[name] = model_obj
-                    metrics_by_model[name] = meta_info.get("metrics", {})
-                    continue
                 except Exception as e:
                     logging.critical(f"[{target}] Meta-Ensemble failed: {e}", exc_info=True)
                     continue
 
             # --- Standard CV models ---
-            model_input = pd.concat(
-                [X_full, df_numeric[other_targets + [target]]] if other_targets else [X_full, df_numeric[[target]]],
-                axis=1
-            )
-            avg_metrics, oof_pred, oof_true, models, _ = time_series_cv_predict(
-                fn, model_input, features=feature_names, target=target,
-                n_splits=N_SPLITS, return_splits=True
-            )
+            else:
+                model_input = pd.concat(
+                    [X_full, df_numeric[other_targets + [target]]] if other_targets else [X_full, df_numeric[[target]]],
+                    axis=1
+                )
+                avg_metrics, oof_pred, oof_true, models, _ = time_series_cv_predict(
+                    fn, model_input, features=feature_names, target=target,
+                    n_splits=N_SPLITS, return_splits=True
+                )
 
-            if oof_pred is None or not np.all(np.isfinite(oof_pred)):
-                mean_val = float(y_full.mean() if np.isfinite(y_full.mean()) else 0.0)
-                oof_pred = pd.Series(np.full(len(y_full), mean_val), index=y_full.index)
-                logging.warning(f"[{target}] CV predictions invalid, using mean fallback")
+                if oof_pred is None or not np.all(np.isfinite(oof_pred)):
+                    mean_val = float(y_full.mean() if np.isfinite(y_full.mean()) else 0.0)
+                    oof_pred = pd.Series(np.full(len(y_full), mean_val), index=y_full.index)
+                    logging.warning(f"[{target}] CV predictions invalid, using mean fallback")
 
-            results[name] = (avg_metrics, oof_pred, models)
-            oof_by_model[name] = (y_full, oof_pred)   # <<< FIXED: tuple (y_true, y_pred)
-            model_objs[name] = models[-1] if models else None
-            metrics_by_model[name] = avg_metrics
+                results[name] = (avg_metrics, oof_pred, models[-1] if models else None)
+                oof_by_model[name] = (y_full, oof_pred)
+                model_objs[name] = models[-1] if models else None
+                metrics_by_model[name] = avg_metrics
 
         except Exception as e:
             logging.error(f"[{target}] Model '{name}' failed: {e}", exc_info=True)
@@ -198,15 +189,29 @@ def _train_for_target(
     # Step 3: Best model selection
     # -----------------------------
     try:
-        best_name, (best_metrics, best_oof_series) = select_best(
-            {k: (v[0], v[1]) for k, v in results.items() if v[1] is not None},
-            METRIC
-        )
+        # Standardize results into dict format expected by select_best
+        standardized_results = {}
+        for k, v in results.items():
+            metrics, oof_pred, model_obj = v[:3]  # safe even if v has extra elements
+            aligned_preds = None
+            if k in oof_by_model and len(oof_by_model[k]) > 2:
+                aligned_preds = oof_by_model[k][2]
+            standardized_results[k] = {
+                "metrics": metrics,
+                "oof_pred": oof_pred,
+                "model_obj": model_obj,
+                "aligned_preds": aligned_preds
+            }
+
+        best_name, best_result = select_best(standardized_results, target)
+        best_metrics = best_result.get("metrics", {})
+        best_oof_series = best_result.get("oof_pred", None)
+        best_model_obj = best_result.get("model_obj", None)
+        aligned_preds = best_result.get("aligned_preds", None)  # Always safe
     except Exception as e:
         logging.critical(f"[{target}] Best model selection failed: {e}", exc_info=True)
         raise RuntimeError(f"Best model selection failed for target '{target}'") from e
 
-    best_model_obj = model_objs.get(best_name, None)
     if best_model_obj is None:
         logging.critical(f"[{target}] Selected best model '{best_name}' is None. Stopping training loop.")
         raise RuntimeError(f"Best model object is None for target '{target}'")
@@ -228,9 +233,13 @@ def _train_for_target(
     logging.info(f"[{target}] Training complete. Best model: {best_name}")
     logging.info(f"[{target}] Metrics: {best_metrics}")
 
+    # -----------------------------
+    # Return all info, aligned_preds included safely
+    # -----------------------------
     return (
         best_name, best_model_obj, best_oof_series,
-        oof_by_model, model_objs, model_objs.get("Meta-Ensemble", None), best_metrics
+        oof_by_model, model_objs, model_objs.get("Meta-Ensemble", None),
+        best_metrics, aligned_preds
     )
 
 
@@ -379,7 +388,7 @@ def main():
             imputer = SimpleImputer(strategy='mean')
             df = pd.DataFrame(imputer.fit_transform(df), columns=df.columns, index=df.index)
 
-        # ---- Drop unwanted features globally ----
+        # Drop unwanted features globally
         def drop_unwanted_features(df: pd.DataFrame) -> pd.DataFrame:
             return df.drop(columns=["exog_dow", "exog_is_weekend"], errors="ignore")
 
@@ -415,7 +424,6 @@ def main():
 
             logging.info(f"=== Starting training for target: {target} ===")
             try:
-                # Combine features + all targets for _train_for_target
                 combined_df = pd.concat([X_full, y_full_all], axis=1)
 
                 # Train the target
@@ -426,18 +434,9 @@ def main():
                     oof_by_model,
                     model_objs,
                     meta_model,
-                    best_metrics
+                    best_metrics,
+                    aligned_preds
                 ) = _train_for_target(combined_df, target)
-
-                # --- Save model immediately ---
-                if best_model is not None:
-                    try:
-                        save_path = save_model(target, best_name, best_model, feature_names)
-                        logging.info(f"Saved model '{best_name}' for target '{target}' to {save_path}")
-                    except Exception as e:
-                        logging.error(f"Failed to save model '{best_name}' for target '{target}': {e}")
-                else:
-                    logging.warning(f"No best model object to save for target '{target}'")
 
                 # Store metrics and OOF predictions
                 final_metrics[target] = best_metrics
@@ -464,12 +463,10 @@ def main():
         # Generate multi-target forecasts
         # -------------------------------
         try:
-
             forecast_df = forecast_with_saved_models(df)  # df is your base_df
             metrics_dict = {}  # metrics from previous OOF / evaluation can be kept separately
 
             logging.info(f"Forecast completed: \n{forecast_df.tail()}")
-            # CSV is already saved inside forecast_with_saved_models
         except Exception as e:
             logging.error(f"Multi-target forecast failed: {e}")
             forecast_df = pd.DataFrame()
@@ -496,3 +493,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
