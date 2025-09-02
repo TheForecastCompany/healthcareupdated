@@ -5,6 +5,7 @@ import logging
 from collections import defaultdict
 from ..utils.save_load import load_model, predict
 from ..utils.data_prep import create_features_combined
+from ..utils.retail_features import create_retail_features_combined
 from ..config import TARGET_COLUMNS, FORECAST_WEEKS, MODEL_DIR, LOOKBACK
 
 logging.basicConfig(
@@ -164,11 +165,26 @@ def forecast_with_saved_models(
         logging.debug(f"\n=== Forecasting week {week+1}/{FORECAST_WEEKS}, date: {current_date} ===")
         week_forecast = {}
 
-        # Create single-row X_next for this week
-        X_next_week = pd.DataFrame(index=[current_date])
-        
-        # FIXED: Use consistent feature generation
-        X_next_week = update_features_consistent(df, X_next_week, TARGET_COLUMNS, max_lag=max_lag)
+        # Build exogenous features for this step using the SAME pipeline as training
+        # This prevents missing columns being filled with zeros
+        try:
+            # Use all history so far (df holds actuals + prior forecasts for targets)
+            hist_df = df[TARGET_COLUMNS].copy()
+            future_df = pd.DataFrame(index=[current_date], columns=TARGET_COLUMNS)
+            # Generate full retail features; take only the test row for current_date
+            _, X_test_full, _, _, _ = create_retail_features_combined(
+                train_df=hist_df,
+                test_df=future_df,
+                targets=TARGET_COLUMNS,
+                max_lag=max_lag,
+                iterative=False
+            )
+            X_next_week = X_test_full.loc[[current_date]]
+        except Exception as e:
+            logging.warning(f"Retail feature build failed during forecasting: {e}; falling back to minimal features")
+            # Fallback to minimal features to avoid crashing
+            X_next_week = pd.DataFrame(index=[current_date])
+            X_next_week = update_features_consistent(df, X_next_week, TARGET_COLUMNS, max_lag=max_lag)
 
         for target in TARGET_COLUMNS:
             model_obj = model_store.get(target)
@@ -199,7 +215,7 @@ def forecast_with_saved_models(
             # -------------------------
             if not is_meta:
                 try:
-                    pred = predict(target, model_obj, X_step, expected_features=expected_features, iterative_step=week+1, LOOKBACK=LOOKBACK)
+                    pred = predict(target, model_obj, X_step, expected_features=expected_features, iterative_step=week+1, lookback=LOOKBACK)
                     week_forecast[target] = float(pred[-1]) if pred.size > 0 else df[target].iloc[-1]
                     logging.debug(f"[{target}] Single/Hybrid prediction: {week_forecast[target]}")
                 except Exception as e:

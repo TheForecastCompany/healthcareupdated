@@ -90,7 +90,15 @@ def run_meta_ensemble(oof_preds_by_model: dict[str, pd.Series], oof_true: pd.Ser
 
     # ------------------ TRAIN META-MODEL ------------------
     try:
-        meta_model = HistGradientBoostingRegressor(random_state=42)
+        # Add regularization and limit depth/iterations to curb overfitting
+        meta_model = HistGradientBoostingRegressor(
+            random_state=42,
+            max_depth=3,
+            max_iter=200,
+            learning_rate=0.05,
+            l2_regularization=0.1,
+            early_stopping=True
+        )
         meta_model.fit(X, y)
         meta_preds = pd.Series(meta_model.predict(X), index=all_idx, name="meta_pred")
         logging.debug(f"Meta-model predictions shape: {meta_preds.shape}")

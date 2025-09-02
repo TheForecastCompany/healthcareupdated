@@ -11,6 +11,7 @@ from .config import (
     MODEL_DIR, FORECAST_WEEKS, LOOKBACK
 )
 from .utils.data_prep import auto_format_csv, create_features_combined
+from .utils.retail_features import create_retail_features_combined
 from .core.cross_validation import time_series_cv_predict
 from .core.meta_ensemble import run_meta_ensemble, select_best
 from .utils.save_load import save_model, load_model
@@ -22,6 +23,8 @@ from .models.xgboost_model import run_xgboost
 from .models.lightgbm_model import run_lightgbm
 from .models.sarimax_model import run_sarimax, run_arima
 from .models.lstm_model import run_lstm
+from .models.nbeats_model import run_nbeats
+from .models.tcn_model import run_tcn
 from .models.hybrid_model import run_hybrid_model
 
 from .models.wrappers import (
@@ -30,6 +33,8 @@ from .models.wrappers import (
     wrap_xgboost,
     wrap_lightgbm,
     wrap_lstm,
+    wrap_nbeats,
+    wrap_tcn,
     wrap_meta,
     wrap_hybrid
 )
@@ -56,9 +61,13 @@ MODEL_FUNCS = {
     "XGBoost": wrap_xgboost,
     "LightGBM": wrap_lightgbm,
     "LSTM": wrap_lstm,
+    "N-BEATS": wrap_nbeats,
+    "TCN": wrap_tcn,
     "Hybrid-XGBoost": lambda train_X, test_X, y_train, y_test, features, target: wrap_hybrid(train_X, test_X, y_train, y_test, features, target, residual_model="xgb"),
     "Hybrid-LightGBM": lambda train_X, test_X, y_train, y_test, features, target: wrap_hybrid(train_X, test_X, y_train, y_test, features, target, residual_model="lgbm"),
     "Hybrid-LSTM": lambda train_X, test_X, y_train, y_test, features, target: wrap_hybrid(train_X, test_X, y_train, y_test, features, target, residual_model="lstm"),
+    "Hybrid-N-BEATS": lambda train_X, test_X, y_train, y_test, features, target: wrap_hybrid(train_X, test_X, y_train, y_test, features, target, residual_model="nbeats"),
+    "Hybrid-TCN": lambda train_X, test_X, y_train, y_test, features, target: wrap_hybrid(train_X, test_X, y_train, y_test, features, target, residual_model="tcn"),
     "Meta-Ensemble": wrap_meta,   # ✅ new addition
 }
 
@@ -82,11 +91,25 @@ def _train_for_target(
     # Step 1: Feature generation
     # -----------------------------
     try:
-        X_full, _, y_full, _, feature_names = create_features_combined(
-            train_df=df_numeric,
-            test_df=df_numeric.iloc[[-1]],
-            targets=[target]
-        )
+        # Use the same feature set as main training to ensure consistency
+        try:
+            X_full, _, y_full, _, feature_names = create_retail_features_combined(
+                train_df=df_numeric,
+                test_df=df_numeric.iloc[[-1]],
+                targets=TARGET_COLUMNS,  # Use all targets to ensure consistent features
+                max_lag=8,
+                iterative=False
+            )
+        except Exception as e:
+            logging.warning(f"Retail features failed for {target}, falling back to basic features: {e}")
+            # Fallback to basic features
+            X_full, _, y_full, _, feature_names = create_features_combined(
+                train_df=df_numeric,
+                test_df=df_numeric.iloc[[-1]],
+                targets=TARGET_COLUMNS,  # Use all targets to ensure consistent features
+                max_lag=5,
+                iterative=False
+            )
         X_full = X_full.reindex(columns=feature_names, fill_value=np.nan)
         X_full = X_full.reindex(df_numeric.index)
         y_full = y_full[target].reindex(X_full.index)
@@ -301,7 +324,7 @@ def _direct_multi_horizon_forecast_tree(
             raise ValueError("feature_names cannot be empty")
 
         # Generate features for full dataset
-        X_full, _, y_full, _, valid_features = create_features_combined(
+        X_full, _, y_full, _, valid_features = create_retail_features_combined(
             df, df.iloc[[-1]], targets=TARGET_COLUMNS
         )
         X_full = X_full[feature_names]  # Ensure only requested features
@@ -443,9 +466,16 @@ def main():
         
         logging.info(f"Train/test split: train={len(train_df)}, test={len(test_df)}")
 
-        X_train, X_test, y_train, y_test, feature_names = create_features_combined(
-            train_df, test_df, targets=TARGET_COLUMNS, max_lag=5, iterative=False
-        )
+        try:
+            X_train, X_test, y_train, y_test, feature_names = create_retail_features_combined(
+                train_df, test_df, targets=TARGET_COLUMNS, max_lag=8, iterative=False
+            )
+        except Exception as e:
+            logging.warning(f"Retail features failed for main training, falling back to basic features: {e}")
+            # Fallback to basic features
+            X_train, X_test, y_train, y_test, feature_names = create_features_combined(
+                train_df, test_df, targets=TARGET_COLUMNS, max_lag=5, iterative=False
+            )
         logging.debug(f"Feature matrices: X_train={X_train.shape}, X_test={X_test.shape}")
         logging.debug(f"All features: {feature_names}")
 

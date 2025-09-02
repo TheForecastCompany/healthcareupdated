@@ -72,12 +72,14 @@ def run_lightgbm(
 
         # --- Hyperparameter grid ---
         params = {
-    "num_leaves": [31, 63],        # don’t go higher until needed
-    "learning_rate": [0.05, 0.1],  # keep just 2 values
-    "n_estimators": [200, 500],    # enough depth, not too big
-    "subsample": [0.8],            # fix this for now
-    "colsample_bytree": [0.8, 1.0] # small variation
-}
+            "num_leaves": [31],
+            "learning_rate": [0.05],
+            "n_estimators": [200, 300],
+            "subsample": [0.8],
+            "colsample_bytree": [0.8],
+            "reg_lambda": [1.0, 5.0],
+            "min_child_samples": [20, 50]
+        }
 
 
         # --- Train with GridSearchCV ---

@@ -6,6 +6,8 @@ from .sarimax_model import run_sarimax, run_arima
 from .xgboost_model import run_xgboost
 from .lightgbm_model import run_lightgbm
 from .lstm_model import run_lstm
+from .nbeats_model import run_nbeats
+from .tcn_model import run_tcn
 from .hybrid_model import run_hybrid_model, safe_series
 from ..core.meta_ensemble import run_meta_ensemble   # <-- NEW IMPORT
 from ..config import LOOKBACK, LSTM_BATCH, LSTM_EPOCHS
@@ -107,6 +109,58 @@ def wrap_lstm(train_X, test_X, y_train, y_test, features, target):
         "type": "lstm",
         "features_used": features,
         "base_preds": {"lstm": preds}
+    }
+
+    return model, preds, metadata_out
+
+
+def wrap_nbeats(train_X, test_X, y_train, y_test, features, target):
+    """
+    Wrapper for the N-BEATS model.
+    Handles safe predictions and metadata formatting.
+    """
+    # Call the run_nbeats function directly
+    model, preds, metadata = run_nbeats(
+        train_df=train_X.join(y_train),
+        test_df=test_X.join(y_test),
+        features=features,
+        target=target
+    )
+
+    # Ensure predictions match test size and safe values
+    preds = safe_preds(preds[-len(test_X):], y_test)
+
+    # Update metadata
+    metadata_out = {
+        "type": "nbeats",
+        "features_used": features,
+        "base_preds": {"nbeats": preds}
+    }
+
+    return model, preds, metadata_out
+
+
+def wrap_tcn(train_X, test_X, y_train, y_test, features, target):
+    """
+    Wrapper for the TCN model.
+    Handles safe predictions and metadata formatting.
+    """
+    # Call the run_tcn function directly
+    model, preds, metadata = run_tcn(
+        train_df=train_X.join(y_train),
+        test_df=test_X.join(y_test),
+        features=features,
+        target=target
+    )
+
+    # Ensure predictions match test size and safe values
+    preds = safe_preds(preds[-len(test_X):], y_test)
+
+    # Update metadata
+    metadata_out = {
+        "type": "tcn",
+        "features_used": features,
+        "base_preds": {"tcn": preds}
     }
 
     return model, preds, metadata_out

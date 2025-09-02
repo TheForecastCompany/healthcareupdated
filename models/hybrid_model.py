@@ -5,7 +5,7 @@ import pandas as pd
 from xgboost import XGBRegressor
 from lightgbm import LGBMRegressor
 from sklearn.ensemble import HistGradientBoostingRegressor
-from sklearn.preprocessing import MinMaxScaler
+from sklearn.preprocessing import MinMaxScaler, StandardScaler
 from sklearn.impute import SimpleImputer
 from tensorflow.keras.models import Sequential
 from tensorflow.keras.layers import LSTM, Dense
@@ -186,7 +186,7 @@ def run_hybrid_model(
 
             # --- Define parameter grids ---
             if model_key == "xgb":
-                base_model = XGBRegressor(
+                ml_model = XGBRegressor(
                     random_state=42, n_jobs=-1, verbosity=0
                 )
                 param_grid = {
@@ -200,7 +200,7 @@ def run_hybrid_model(
                 }
 
             elif model_key == "lgbm":
-                base_model = LGBMRegressor(
+                ml_model = LGBMRegressor(
                     random_state=42, n_jobs=-1
                 )
                 param_grid = {
@@ -216,7 +216,7 @@ def run_hybrid_model(
                 }
 
             else:  # hgb
-                base_model = HistGradientBoostingRegressor(
+                ml_model = HistGradientBoostingRegressor(
                     early_stopping=True, random_state=42
                 )
                 param_grid = {
@@ -231,6 +231,79 @@ def run_hybrid_model(
             ml_model.fit(X_train_clean.loc[residuals_clipped.index], residuals_clipped)
             res_pred = ml_model.predict(X_test_clean.reindex(columns=X_train_clean.columns, fill_value=0.0))
             logging.debug(f"[{target}] Residual model predictions length={len(res_pred)}")
+
+        elif model_key=="nbeats":
+            logging.info(f"[{target}] Fitting N-BEATS residual model")
+            from .nbeats_model import NBeatsModel
+            scaler_X, scaler_y = StandardScaler(), StandardScaler()
+            X_scaled = scaler_X.fit_transform(X_train_clean)
+            y_scaled = scaler_y.fit_transform(residuals_clipped.values.reshape(-1,1))
+            adj_lookback = min(LOOKBACK, len(X_scaled), len(test_df))
+            X_seq, y_seq = _to_sequences(X_scaled, y_scaled, lookback=adj_lookback)
+            logging.debug(f"[{target}] N-BEATS sequences: X_seq={X_seq.shape}, y_seq={y_seq.shape}")
+            if X_seq.size>0:
+                ml_model = NBeatsModel(
+                    lookback=adj_lookback,
+                    forecast_horizon=1,
+                    num_blocks=3,
+                    units=256,
+                    thetas_dim=4,
+                    num_hidden_layers=3,
+                    dropout_rate=0.1
+                )
+                ml_model.fit(X_seq, y_seq)
+                logging.debug(f"[{target}] N-BEATS trained")
+            else:
+                logging.warning(f"[{target}] No sequences generated for N-BEATS, using fallback")
+                ml_model = None
+
+            if ml_model is not None:
+                X_test_scaled = scaler_X.transform(X_test_clean)
+                combined_X = np.vstack([X_scaled[-adj_lookback:], X_test_scaled])
+                combined_y = np.vstack([y_scaled[-adj_lookback:], np.zeros((len(X_test_scaled),1))])
+                X_test_seq, _ = _to_sequences(combined_X, combined_y, lookback=adj_lookback)
+                if X_test_seq.size>0:
+                    preds_scaled = ml_model.predict(X_test_seq)
+                    if len(preds_scaled)<len(test_df):
+                        preds_scaled = np.pad(preds_scaled,(0,len(test_df)-len(preds_scaled)),constant_values=preds_scaled[-1] if len(preds_scaled)>0 else 0.0)
+                    res_pred = scaler_y.inverse_transform(preds_scaled.reshape(-1,1)).flatten()
+                logging.debug(f"[{target}] N-BEATS residual predictions length={len(res_pred)}")
+
+        elif model_key=="tcn":
+            logging.info(f"[{target}] Fitting TCN residual model")
+            from .tcn_model import TCNModel
+            scaler_X, scaler_y = StandardScaler(), StandardScaler()
+            X_scaled = scaler_X.fit_transform(X_train_clean)
+            y_scaled = scaler_y.fit_transform(residuals_clipped.values.reshape(-1,1))
+            adj_lookback = min(LOOKBACK, len(X_scaled), len(test_df))
+            X_seq, y_seq = _to_sequences(X_scaled, y_scaled, lookback=adj_lookback)
+            logging.debug(f"[{target}] TCN sequences: X_seq={X_seq.shape}, y_seq={y_seq.shape}")
+            if X_seq.size>0:
+                ml_model = TCNModel(
+                    lookback=adj_lookback,
+                    forecast_horizon=1,
+                    num_filters=64,
+                    kernel_size=3,
+                    num_blocks=3,
+                    dropout_rate=0.2
+                )
+                ml_model.fit(X_seq, y_seq)
+                logging.debug(f"[{target}] TCN trained")
+            else:
+                logging.warning(f"[{target}] No sequences generated for TCN, using fallback")
+                ml_model = None
+
+            if ml_model is not None:
+                X_test_scaled = scaler_X.transform(X_test_clean)
+                combined_X = np.vstack([X_scaled[-adj_lookback:], X_test_scaled])
+                combined_y = np.vstack([y_scaled[-adj_lookback:], np.zeros((len(X_test_scaled),1))])
+                X_test_seq, _ = _to_sequences(combined_X, combined_y, lookback=adj_lookback)
+                if X_test_seq.size>0:
+                    preds_scaled = ml_model.predict(X_test_seq)
+                    if len(preds_scaled)<len(test_df):
+                        preds_scaled = np.pad(preds_scaled,(0,len(test_df)-len(preds_scaled)),constant_values=preds_scaled[-1] if len(preds_scaled)>0 else 0.0)
+                    res_pred = scaler_y.inverse_transform(preds_scaled.reshape(-1,1)).flatten()
+                logging.debug(f"[{target}] TCN residual predictions length={len(res_pred)}")
 
         elif model_key=="lstm":
             logging.info(f"[{target}] Fitting LSTM residual model")
@@ -251,7 +324,11 @@ def run_hybrid_model(
                 ml_model.compile(optimizer="adam", loss="mse")
                 ml_model.fit(X_seq, y_seq, epochs=LSTM_EPOCHS, batch_size=LSTM_BATCH, verbose=0)
                 logging.debug(f"[{target}] LSTM trained")
+            else:
+                logging.warning(f"[{target}] No sequences generated for LSTM, using fallback")
+                ml_model = None
 
+            if ml_model is not None:
                 X_test_scaled = scaler_X.transform(X_test_clean)
                 combined_X = np.vstack([X_scaled[-adj_lookback:], X_test_scaled])
                 combined_y = np.vstack([y_scaled[-adj_lookback:], np.zeros((len(X_test_scaled),1))])
