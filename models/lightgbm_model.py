@@ -72,12 +72,13 @@ def run_lightgbm(
 
         # --- Hyperparameter grid ---
         params = {
-            'num_leaves': [8, 16],
-            'learning_rate': [0.05, 0.1],
-            'n_estimators': [10, 50],
-            'subsample': [0.8, 1.0],
-            'colsample_bytree': [0.8, 1.0],
-        }
+    "num_leaves": [31, 63],        # don’t go higher until needed
+    "learning_rate": [0.05, 0.1],  # keep just 2 values
+    "n_estimators": [200, 500],    # enough depth, not too big
+    "subsample": [0.8],            # fix this for now
+    "colsample_bytree": [0.8, 1.0] # small variation
+}
+
 
         # --- Train with GridSearchCV ---
         try:
@@ -85,6 +86,10 @@ def run_lightgbm(
             grid = GridSearchCV(model, params, scoring="r2", cv=3, n_jobs=-1)
             grid.fit(X_train, y_train)
             best_model = grid.best_estimator_
+            
+            # Store feature names on the model for prediction
+            best_model.feature_names_ = list(X_train.columns)
+            
             logging.debug(f"Best params for {target}: {grid.best_params_}")
         except Exception as e:
             logging.error(f"GridSearchCV failed for {target}: {e}")

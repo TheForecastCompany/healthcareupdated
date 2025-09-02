@@ -1,4 +1,5 @@
 from __future__ import annotations
+from xml.parsers.expat import model
 import pandas as pd
 import numpy as np
 from statsmodels.tsa.statespace.sarimax import SARIMAX
@@ -12,6 +13,8 @@ from ._sarimax_cache import sarimax_params_cache
 # Logging setup
 logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
 
+# FIXED: Define exog_templates as a module-level dictionary
+exog_templates = {}
 
 def _safe_exog_for_sarimax(df: pd.DataFrame, features: list[str]) -> pd.DataFrame | None:
     """
@@ -78,6 +81,9 @@ def run_sarimax(train_df: pd.DataFrame, test_df: pd.DataFrame, features: list[st
     # --- Safe exogenous handling ---
     exog_train = _safe_exog_for_sarimax(train_df, features)
     exog_test = _safe_exog_for_sarimax(test_df, features)
+    
+    # FIXED: Store exog template properly
+    exog_templates[target] = exog_train.copy() if exog_train is not None else None
 
     if exog_train is not None and exog_test is not None:
         # Align columns
@@ -143,7 +149,12 @@ def run_sarimax(train_df: pd.DataFrame, test_df: pd.DataFrame, features: list[st
             enforce_stationarity=False,
             enforce_invertibility=False,
         ).fit(disp=False)
+        
+        # FIXED: Store exogenous column names on the model
+        model.exog_names = list(exog_train.columns) if exog_train is not None else []
+        
         logging.info(f"[{target}] SARIMAX fit complete. order={order}, seasonal_order={seasonal_order}")
+        logging.debug(f"[{target}] Exog names stored: {model.exog_names}")
     except Exception as e:
         logging.error(f"[{target}] SARIMAX fit failed: {e}")
         preds = pd.Series(np.full(len(test_df), y_train.mean()), index=test_df.index)
@@ -206,8 +217,13 @@ def run_arima(train_df: pd.DataFrame, test_df: pd.DataFrame, features: list[str]
             error_action="ignore",
             with_intercept=True,
         )
+        
+        # FIXED: Store exogenous column names on the model
+        model.exog_names = list(exog_train.columns) if exog_train is not None else []
+        
         metadata = {"order": model.order, "seasonal_order": model.seasonal_order}
         logging.debug(f"[{target}] ARIMA fitted: order={model.order}, seasonal_order={model.seasonal_order}")
+        logging.debug(f"[{target}] Exog names stored: {model.exog_names}")
     except Exception as e:
         logging.error(f"[{target}] ARIMA fitting failed: {e}")
         preds = pd.Series(np.full(len(test_df), train_df[target].mean()), index=test_df.index)

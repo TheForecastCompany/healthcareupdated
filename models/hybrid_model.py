@@ -1,3 +1,4 @@
+# File: project/models/hybrid_model.py
 from __future__ import annotations
 import numpy as np
 import pandas as pd
@@ -76,29 +77,17 @@ def _to_sequences(X: np.ndarray, y: np.ndarray, lookback: int = LOOKBACK):
 
 
 def safe_series(arr, idx, fill=0.0) -> pd.Series:
-    """
-    Convert predictions to pd.Series aligned to idx.
-    Guarantees finite values (no NaN/Inf) by imputing with median or `fill`.
-    """
     arr = np.array(arr, dtype=float).flatten()
-
-    # Truncate or pad to match index length
     if len(arr) < len(idx):
         arr = np.pad(arr, (0, len(idx) - len(arr)), constant_values=np.nan)
     elif len(arr) > len(idx):
         arr = arr[:len(idx)]
-
     s = pd.Series(arr, index=idx)
-
-    # Replace bad values with finite median (or fallback to fill)
     if s.isna().all() or not np.isfinite(s).any():
         s[:] = fill
     else:
         median_val = np.nanmedian(s.replace([np.inf, -np.inf], np.nan))
-        s = s.replace([np.inf, -np.inf], np.nan).fillna(
-            median_val if np.isfinite(median_val) else fill
-        )
-
+        s = s.replace([np.inf, -np.inf], np.nan).fillna(median_val if np.isfinite(median_val) else fill)
     return s
 
 
@@ -107,41 +96,49 @@ def run_hybrid_model(
     test_df: pd.DataFrame,
     features: list[str],
     target: str,
-    residual_model: str = "hgb",
+    residual_model: str = "hgb"
 ):
     """
-    Hybrid model = SARIMAX + residual ML model (XGB/LGBM/HGB/LSTM).
-    Returns (residual_model_object, hybrid_predictions, metadata).
-    Metrics are numeric to ensure compatibility with select_best.
+    Hybrid = SARIMAX + residual ML (XGB/LGBM/HGB/LSTM).
+    Returns: (ml_model, hybrid_preds, metadata)
     """
     try:
-        train_df = train_df.copy().sort_index()
-        test_df = test_df.copy().sort_index()
-        m = _seasonal_period_from_freq(FREQ)
+        logging.info(f"[{target}] Starting hybrid model run ({residual_model.upper()})")
+        train_df, test_df = train_df.sort_index(), test_df.sort_index()
+        logging.debug(f"[{target}] train_df.shape={train_df.shape}, test_df.shape={test_df.shape}")
 
-        # --- Exogenous features ---
+        # --- Seasonal period ---
+        m = _seasonal_period_from_freq(FREQ)
+        logging.debug(f"[{target}] Seasonal period (m)={m}")
+
+        # --- Exogenous variables ---
         exog_train = _safe_exog_for_sarimax(train_df, features)
         exog_test = _safe_exog_for_sarimax(test_df, features)
         if exog_train is not None and exog_test is not None:
             exog_test = exog_test.reindex(columns=exog_train.columns, fill_value=0.0)
+        logging.debug(f"[{target}] exog_train.shape={None if exog_train is None else exog_train.shape}, exog_test.shape={None if exog_test is None else exog_test.shape}")
 
         # --- Target & residuals ---
-        y_train = train_df[target].copy()
+        y_train = train_df[target]
         y_train_na = y_train.dropna()
+        logging.debug(f"[{target}] y_train_na length={len(y_train_na)}, NaNs={y_train.isna().sum()}")
         if exog_train is not None:
             exog_train = exog_train.loc[y_train_na.index]
 
         # --- SARIMAX order ---
         if len(y_train_na) < 3:
-            order, seasonal_order = (1, 0, 0), (0, 0, 0, 0)
+            order, seasonal_order = (1,0,0), (0,0,0,0)
+            logging.warning(f"[{target}] Not enough data for auto_arima, using fallback order={order}, seasonal_order={seasonal_order}")
         elif target in sarimax_params_cache:
             order, seasonal_order = sarimax_params_cache[target]
+            logging.debug(f"[{target}] Using cached SARIMAX params: order={order}, seasonal_order={seasonal_order}")
         else:
+            logging.debug(f"[{target}] Running auto_arima for SARIMAX")
             ts_auto = auto_arima(
                 y_train_na,
                 X=exog_train if exog_train is not None else None,
-                seasonal=m > 1 and len(y_train_na) >= 2 * m,
-                m=m if m > 1 else 1,
+                seasonal=m>1 and len(y_train_na) >= 2*m,
+                m=m if m>1 else 1,
                 max_p=2, max_q=2, max_d=1,
                 max_P=1, max_Q=1, max_D=1,
                 suppress_warnings=True,
@@ -149,8 +146,9 @@ def run_hybrid_model(
                 error_action="ignore",
             )
             order = ts_auto.order
-            seasonal_order = ts_auto.seasonal_order if getattr(ts_auto, "seasonal", False) else (0, 0, 0, 0)
+            seasonal_order = ts_auto.seasonal_order if getattr(ts_auto, "seasonal", False) else (0,0,0,0)
             sarimax_params_cache[target] = (order, seasonal_order)
+            logging.debug(f"[{target}] Auto_arima determined SARIMAX params: order={order}, seasonal_order={seasonal_order}")
 
         # --- Fit SARIMAX ---
         sarimax = SARIMAX(
@@ -159,106 +157,167 @@ def run_hybrid_model(
             order=order,
             seasonal_order=seasonal_order,
             enforce_stationarity=False,
-            enforce_invertibility=False,
+            enforce_invertibility=False
         ).fit(disp=False)
+        logging.debug(f"[{target}] SARIMAX fitted, in-sample fitted values length={len(sarimax.fittedvalues)}")
 
-        # --- Compute residuals ---
         sarimax_fitted = pd.Series(
             sarimax.fittedvalues.reindex(train_df.index).ffill().bfill(),
-            index=train_df.index,
+            index=train_df.index
         )
         residuals = (train_df[target] - sarimax_fitted).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        residual_clip_threshold = 10 * np.std(residuals)
+        residuals_clipped = residuals.clip(lower=-residual_clip_threshold, upper=residual_clip_threshold)
+        logging.debug(f"[{target}] Residuals clipped at ±{residual_clip_threshold:.2f}")
 
         # --- Clean features ---
         imputer = SimpleImputer(strategy="mean")
-        X_train_clean = pd.DataFrame(
-            imputer.fit_transform(train_df[features]), columns=features, index=train_df.index
-        )
-        X_test_clean = pd.DataFrame(
-            imputer.transform(test_df[features]), columns=features, index=test_df.index
-        )
+        X_train_clean = pd.DataFrame(imputer.fit_transform(train_df[features]), columns=features, index=train_df.index)
+        X_test_clean = pd.DataFrame(imputer.transform(test_df[features]), columns=features, index=test_df.index)
+        logging.debug(f"[{target}] X_train_clean.shape={X_train_clean.shape}, X_test_clean.shape={X_test_clean.shape}")
 
-        # --- Fit residual ML model ---
+        # --- Fit residual model ---
         ml_model = None
         res_pred = np.zeros(len(test_df))
-        try:
-            if residual_model.lower() == "xgb":
-                ml_model = XGBRegressor(n_estimators=50, max_depth=4, learning_rate=0.05,
-                                        subsample=0.9, colsample_bytree=0.9, random_state=42, n_jobs=-1)
-                ml_model.fit(X_train_clean, residuals)
-                res_pred = ml_model.predict(X_test_clean)
+        model_key = residual_model.lower()
 
-            elif residual_model.lower() == "lgbm":
-                ml_model = LGBMRegressor(n_estimators=50, learning_rate=0.05, num_leaves=16, random_state=42)
-                ml_model.fit(X_train_clean, residuals)
-                X_test_aligned = X_test_clean.reindex(columns=ml_model.feature_name_, fill_value=0.0)
-                res_pred = ml_model.predict(X_test_aligned)
+        if model_key in ["xgb", "lgbm", "hgb"]:
+            logging.info(f"[{target}] Fitting residual model: {residual_model.upper()}")
 
-            elif residual_model.lower() == "hgb":
-                ml_model = HistGradientBoostingRegressor(random_state=42)
-                ml_model.fit(X_train_clean, residuals)
-                res_pred = ml_model.predict(X_test_clean)
+            # --- Define parameter grids ---
+            if model_key == "xgb":
+                base_model = XGBRegressor(
+                    random_state=42, n_jobs=-1, verbosity=0
+                )
+                param_grid = {
+                    "n_estimators": [200, 500, 1000],
+                    "max_depth": [3, 5, 7],
+                    "learning_rate": [0.01, 0.05, 0.1],
+                    "subsample": [0.7, 0.9, 1.0],
+                    "colsample_bytree": [0.7, 0.9, 1.0],
+                    "reg_lambda": [0, 1, 5],
+                    "reg_alpha": [0, 0.1, 1],
+                }
 
-            elif residual_model.lower() == "lstm":
-                scaler_X, scaler_y = MinMaxScaler(), MinMaxScaler()
-                X_scaled = scaler_X.fit_transform(X_train_clean)
-                y_scaled = scaler_y.fit_transform(residuals.values.reshape(-1, 1))
-                adj_lookback = min(LOOKBACK, len(X_scaled), len(test_df))
-                X_seq, y_seq = _to_sequences(X_scaled, y_scaled, lookback=adj_lookback)
-                if X_seq.size > 0:
-                    ml_model = _build_lstm_residual_model(X_seq, y_seq)
-                    X_test_scaled = scaler_X.transform(X_test_clean)
-                    combined_X = np.vstack([X_scaled[-adj_lookback:], X_test_scaled])
-                    combined_y = np.vstack([y_scaled[-adj_lookback:], np.zeros((len(X_test_scaled), 1))])
-                    X_test_seq, _ = _to_sequences(combined_X, combined_y, lookback=adj_lookback)
-                    if X_test_seq.size > 0:
-                        preds_scaled = ml_model.predict(X_test_seq, verbose=0).flatten()
-                        last_val = preds_scaled[-1] if len(preds_scaled) > 0 else 0.0
-                        if len(preds_scaled) < len(test_df):
-                            preds_scaled = np.pad(preds_scaled, (0, len(test_df) - len(preds_scaled)), constant_values=last_val)
-                        res_pred = scaler_y.inverse_transform(preds_scaled.reshape(-1, 1)).flatten()
-        except Exception as e:
-            logging.error(f"Residual model training failed: {e}")
-            res_pred = np.full(len(test_df), float(residuals.mean()))
+            elif model_key == "lgbm":
+                base_model = LGBMRegressor(
+                    random_state=42, n_jobs=-1
+                )
+                param_grid = {
+                    "n_estimators": [200, 500, 1000],
+                    "learning_rate": [0.01, 0.05, 0.1],
+                    "num_leaves": [31, 63, 127],
+                    "max_depth": [-1, 5, 10],
+                    "min_child_samples": [20, 50, 100],
+                    "subsample": [0.7, 0.9, 1.0],
+                    "colsample_bytree": [0.7, 0.9, 1.0],
+                    "reg_alpha": [0, 0.5, 1.0],
+                    "reg_lambda": [0, 1, 5],
+                }
 
+            else:  # hgb
+                base_model = HistGradientBoostingRegressor(
+                    early_stopping=True, random_state=42
+                )
+                param_grid = {
+                    "max_iter": [200, 500, 1000],
+                    "learning_rate": [0.01, 0.05, 0.1],
+                    "max_depth": [3, 5, None],
+                    "min_samples_leaf": [10, 30, 100],
+                    "l2_regularization": [0, 1, 10],
+                    "max_bins": [127, 255],
+                }
+
+            ml_model.fit(X_train_clean.loc[residuals_clipped.index], residuals_clipped)
+            res_pred = ml_model.predict(X_test_clean.reindex(columns=X_train_clean.columns, fill_value=0.0))
+            logging.debug(f"[{target}] Residual model predictions length={len(res_pred)}")
+
+        elif model_key=="lstm":
+            logging.info(f"[{target}] Fitting LSTM residual model")
+            from tensorflow.keras.layers import Input
+            scaler_X, scaler_y = MinMaxScaler(), MinMaxScaler()
+            X_scaled = scaler_X.fit_transform(X_train_clean)
+            y_scaled = scaler_y.fit_transform(residuals_clipped.values.reshape(-1,1))
+            adj_lookback = min(LOOKBACK, len(X_scaled), len(test_df))
+            X_seq, y_seq = _to_sequences(X_scaled, y_scaled, lookback=adj_lookback)
+            logging.debug(f"[{target}] LSTM sequences: X_seq={X_seq.shape}, y_seq={y_seq.shape}")
+            if X_seq.size>0:
+                ml_model = Sequential([
+                    Input(shape=(X_seq.shape[1], X_seq.shape[2])),
+                    LSTM(64, activation="tanh"),
+                    Dense(32, activation="relu"),
+                    Dense(1)
+                ])
+                ml_model.compile(optimizer="adam", loss="mse")
+                ml_model.fit(X_seq, y_seq, epochs=LSTM_EPOCHS, batch_size=LSTM_BATCH, verbose=0)
+                logging.debug(f"[{target}] LSTM trained")
+
+                X_test_scaled = scaler_X.transform(X_test_clean)
+                combined_X = np.vstack([X_scaled[-adj_lookback:], X_test_scaled])
+                combined_y = np.vstack([y_scaled[-adj_lookback:], np.zeros((len(X_test_scaled),1))])
+                X_test_seq, _ = _to_sequences(combined_X, combined_y, lookback=adj_lookback)
+                if X_test_seq.size>0:
+                    preds_scaled = ml_model.predict(X_test_seq, verbose=0).flatten()
+                    if len(preds_scaled)<len(test_df):
+                        preds_scaled = np.pad(preds_scaled,(0,len(test_df)-len(preds_scaled)),constant_values=preds_scaled[-1] if len(preds_scaled)>0 else 0.0)
+                    res_pred = scaler_y.inverse_transform(preds_scaled.reshape(-1,1)).flatten()
+                logging.debug(f"[{target}] LSTM residual predictions length={len(res_pred)}")
+
+        # --- Safe series for predictions ---
         res_pred = safe_series(res_pred, test_df.index)
-
-        # --- SARIMAX forecast ---
-        try:
-            sarimax_forecast = sarimax.get_forecast(steps=len(test_df),
-                                                    exog=exog_test if exog_test is not None else None).predicted_mean
-        except Exception as e:
-            logging.error(f"SARIMAX forecast failed: {e}")
-            sarimax_forecast = np.zeros(len(test_df))
-
-        sarimax_pred = safe_series(sarimax_forecast, test_df.index)
-
-        # --- Hybrid predictions ---
+        sarimax_pred = safe_series(
+            sarimax.get_forecast(steps=len(test_df), exog=exog_test if exog_test is not None else None).predicted_mean,
+            test_df.index
+        )
         hybrid_preds = safe_series(sarimax_pred.values + res_pred.values, test_df.index)
+        logging.debug(f"[{target}] Hybrid predictions length={len(hybrid_preds)}")
 
-        # --- Compute numeric metrics ---
-        y_true = safe_series(test_df[target], hybrid_preds.index, fill=np.nan)
-        mask = np.isfinite(y_true.values) & np.isfinite(hybrid_preds.values)
-        metrics = evaluate_model(y_true[mask], hybrid_preds[mask])
-        # Ensure all metrics numeric
-        metrics = {k: float(metrics.get(k, 0.0)) for k in ["r2", "mae", "rmse", "corr", "mape"]}
+        # --- Metrics computation ---
+        y_true_clean = safe_series(test_df[target], hybrid_preds.index, fill=0.0)
+        y_arr, p_arr = np.nan_to_num(y_true_clean.values, nan=0.0,posinf=0.0,neginf=0.0), np.nan_to_num(hybrid_preds.values, nan=0.0,posinf=0.0,neginf=0.0)
+        metrics = evaluate_model(y_arr, p_arr) or {}
+        try:
+            metrics.update({
+                "mae": float(np.mean(np.abs(y_arr-p_arr))),
+                "rmse": float(np.sqrt(np.mean((y_arr-p_arr)**2))),
+                "corr": float(np.corrcoef(y_arr,p_arr)[0,1]) if np.std(y_arr)>1e-8 and np.std(p_arr)>1e-8 else 0.0,
+                "r2": float(1.0 - np.sum((y_arr-p_arr)**2)/np.sum((y_arr-np.mean(y_arr))**2)) if np.sum((y_arr-np.mean(y_arr))**2)>1e-12 else 0.0,
+                "mape": float(np.mean(np.abs((y_arr-p_arr)/y_arr[y_arr!=0]))*100) if np.any(y_arr!=0) else 0.0
+            })
+        except Exception as e:
+            logging.error(f"[{target}] Metrics computation failed: {e}", exc_info=True)
+            metrics = {k:0.0 for k in ["r2","mae","rmse","corr","mape"]}
+        logging.debug(f"[{target}] Metrics: {metrics}")
 
+        # --- Metadata ---
         metadata = {
             "sarimax": sarimax,
             "residual_model": ml_model,
-            "residual_mae": residuals.abs().mean(),
+            "residual_mae": float(np.nanmean(np.abs(residuals))) if np.isfinite(np.nanmean(np.abs(residuals))) else 0.0,
             "metrics": metrics,
-            "base_preds": {"sarimax": sarimax_pred, "residual": res_pred},
+            "base_preds": {
+                "sarimax": sarimax_pred,
+                "residual": res_pred,
+                "hybrid": hybrid_preds
+            }
         }
 
-        logging.info(f"Hybrid model for target '{target}' ran successfully.")
+        logging.info(f"[{target}] Hybrid model run completed successfully.")
         return ml_model, hybrid_preds, metadata
 
     except Exception as e:
-        logging.error(f"Hybrid model failed for target '{target}': {e}")
-        safe_base_preds = {"sarimax": pd.Series(np.zeros(len(test_df)), index=test_df.index),
-                           "residual": pd.Series(np.zeros(len(test_df)), index=test_df.index)}
-        return None, pd.Series(np.zeros(len(test_df)), index=test_df.index), \
-               {"metrics": {k: 0.0 for k in ["r2", "mae", "rmse", "corr", "mape"]}, "base_preds": safe_base_preds}
+        logging.error(f"[{target}] Hybrid model failed: {e}", exc_info=True)
+        fallback_preds = pd.Series(np.zeros(len(test_df)), index=test_df.index)
+        return None, fallback_preds, {
+            "metrics": {k:0.0 for k in ["r2","mae","rmse","corr","mape"]},
+            "base_preds": {"hybrid": fallback_preds}
+        }
+
+
+
+
+
+
+
 
 

@@ -70,7 +70,7 @@ def _calendar_features(index: pd.DatetimeIndex, freq: str = FREQ) -> pd.DataFram
     return out
 
 def _build_target_lag_roll(df: pd.DataFrame, targets: List[str], max_lag: int = 5) -> pd.DataFrame:
-    """Compute lag and rolling features for targets using strictly past values."""
+    """Compute lag and rolling features for targets using strictly past values, safely handling initial NaNs."""
     feats = pd.DataFrame(index=df.index)
 
     for t in targets:
@@ -78,18 +78,28 @@ def _build_target_lag_roll(df: pd.DataFrame, targets: List[str], max_lag: int = 
             continue
         s = pd.to_numeric(df[t], errors="coerce")
 
+        # Lags
         for lag in range(1, max_lag + 1):
             feats[f'exog_{t}_lag{lag}'] = s.shift(lag)
 
         s_shifted = s.shift(1)
+
+        # Rolling stats
         feats[f'exog_{t}_rollmean_4'] = s_shifted.rolling(4, min_periods=1).mean()
         feats[f'exog_{t}_rollmean_8'] = s_shifted.rolling(8, min_periods=1).mean()
         feats[f'exog_{t}_rollstd_4'] = s_shifted.rolling(4, min_periods=1).std()
+
+        # Differences & pct change
         feats[f'exog_{t}_diff1'] = s_shifted.diff(1)
         feats[f'exog_{t}_pct1'] = s_shifted.pct_change(1)
 
-    feats = pd.DataFrame(SimpleImputer(strategy='mean').fit_transform(feats),
-                         columns=feats.columns, index=feats.index)
+    # Impute any remaining NaNs with mean of the column (safe for iterative prediction)
+    feats = pd.DataFrame(
+        SimpleImputer(strategy='mean').fit_transform(feats),
+        columns=feats.columns,
+        index=feats.index
+    )
+
     return feats
 
 def create_features_combined(
@@ -135,20 +145,45 @@ def create_features_combined(
         y_test = test_df[targets]
 
     else:
-        # Iterative mode (rolling prediction)
+        # ---------- ITERATIVE TEST FEATURES ----------
         history = train_df[targets].copy()
         X_test_list, y_test_list = [], []
 
+        # Use a SimpleImputer fitted on training to handle any remaining NaNs consistently
+        imputer = SimpleImputer(strategy='mean')
+        imputer.fit(X_train)
+
         for idx in test_df.index:
+            # Only last max_lag rows needed for lag calculation
+            history_window = history.tail(max_lag)
+
+            # Calendar features for current step
             cal_step = add_holiday_feature(
-                _calendar_features(history.index.append(pd.Index([idx])), freq=FREQ),
-                freq=FREQ,
+                _calendar_features(history_window.index.append(pd.Index([idx])), freq=FREQ),
+                freq=FREQ
             )
-            lags_step = _build_target_lag_roll(history, targets, max_lag=max_lag)
+
+            # Lag & rolling features, fill NaNs immediately
+            lags_step = _build_target_lag_roll(history_window, targets, max_lag=max_lag, fillna=True)
+
+            # Combine features
             feat_step = pd.concat([cal_step, lags_step], axis=1).iloc[[-1]]
 
-            # Predict & append prediction (not ground truth)
-            y_pred = pd.Series(model.predict(feat_step), index=targets)
+            # Ensure feature names match training
+            feat_step = feat_step.reindex(columns=X_train.columns, fill_value=0.0)
+
+            # Optional: impute using training statistics for absolute safety
+            feat_step = pd.DataFrame(
+                imputer.transform(feat_step),
+                columns=feat_step.columns,
+                index=feat_step.index
+            )
+
+            # Predict & append (not using ground truth)
+            y_pred = pd.Series(
+                model.predict(feat_step, expected_features=list(feat_step.columns)),
+                index=targets
+            )
             history = pd.concat([history, pd.DataFrame([y_pred], index=[idx])])
 
             X_test_list.append(feat_step)
@@ -156,6 +191,7 @@ def create_features_combined(
 
         X_test = pd.concat(X_test_list, axis=0)
         y_test = pd.DataFrame(y_test_list, index=test_df.index)
+
 
     # ---------- ALIGN ----------
     feature_names = list(X_train.columns)

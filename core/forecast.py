@@ -5,323 +5,374 @@ import logging
 from collections import defaultdict
 from ..utils.save_load import load_model, predict
 from ..utils.data_prep import create_features_combined
-from ..config import TARGET_COLUMNS, FORECAST_WEEKS, MODEL_DIR
-
+from ..config import TARGET_COLUMNS, FORECAST_WEEKS, MODEL_DIR, LOOKBACK
 
 logging.basicConfig(
-    level=logging.DEBUG,  # 👈 must be DEBUG
+    level=logging.DEBUG,
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
-        logging.StreamHandler(),  # to console
-        logging.FileHandler("forecast_debug.log", mode="w")  # optional, to file
+        logging.StreamHandler(),
+        logging.FileHandler("forecast_debug.log", mode="w")
     ]
 )
 
-def ensure_all_targets_present(week_forecast: dict) -> dict:
-    """Ensure all targets are present in the forecast dict, filling with np.nan if missing."""
-    for target in TARGET_COLUMNS:
-        if target not in week_forecast:
-            week_forecast[target] = np.nan
-    return week_forecast
+def update_features_consistent(
+    df: pd.DataFrame,
+    X_next: pd.DataFrame,
+    all_targets: list,
+    max_lag: int = 5,
+    freq: str = "W"
+) -> pd.DataFrame:
+    """
+    FIXED: Use the same feature generation logic as create_features_combined
+    to ensure consistency between training and forecasting features.
+    """
+    import pandas as pd
+    import numpy as np
+    from pandas.tseries.holiday import USFederalHolidayCalendar
+    from sklearn.impute import SimpleImputer
+    import logging
 
-def update_lag_features(df: pd.DataFrame, targets, lags=[1, 7, 14]):
-    """
-    After appending a predicted row, update lagged features for iterative forecasting.
-    """
-    for target in targets:
-        for lag in lags:
-            col_name = f"{target}_lag_{lag}"
-            df[col_name] = df[target].shift(lag)
-    return df
+    logging.debug("=== update_features_consistent START ===")
+    logging.debug(f"history idx range: {df.index.min()} -> {df.index.max()}; "
+                  f"X_next idx: {list(X_next.index)}")
 
-def forecast_with_saved_models(base_df: pd.DataFrame) -> pd.DataFrame:
+    # Combined timeline - add more historical context for rolling features
+    combined_index = df.index.union(X_next.index).sort_values()
+    
+    # Calendar features - same as training
+    def _calendar_features(index: pd.DatetimeIndex, freq: str = freq) -> pd.DataFrame:
+        out = pd.DataFrame(index=index)
+        out['exog_week'] = index.isocalendar().week.astype(int)
+        out['exog_month'] = index.month
+        out['exog_quarter'] = index.quarter
+        out['exog_year'] = index.year
+        return out
+    
+    def add_holiday_feature(df: pd.DataFrame, freq: str = freq) -> pd.DataFrame:
+        if df.empty or not isinstance(df.index, pd.DatetimeIndex):
+            raise ValueError("df must have a DatetimeIndex")
+        
+        cal = USFederalHolidayCalendar()
+        start = df.index.min()
+        end = df.index.max()
+        try:
+            holidays = cal.holidays(start=start, end=end)
+            if freq.upper().startswith("W"):
+                df['is_holiday'] = [
+                    int(any((idx - pd.Timedelta(days=6) <= holidays) & (holidays <= idx)))
+                    for idx in df.index
+                ]
+            else:
+                df['is_holiday'] = df.index.isin(holidays).astype(int)
+        except Exception as e:
+            logging.warning(f"Holiday calc failed: {e}")
+            df['is_holiday'] = 0
+        return df
+
+    # Generate calendar features
+    cal_features = add_holiday_feature(_calendar_features(combined_index, freq))
+    X_work = cal_features.copy()
+
+    # Target-based features - same logic as training
+    def _build_target_lag_roll(df_targets: pd.DataFrame, targets: list, max_lag: int = 5) -> pd.DataFrame:
+        feats = pd.DataFrame(index=df_targets.index)
+        
+        for t in targets:
+            if t not in df_targets.columns:
+                continue
+            s = pd.to_numeric(df_targets[t], errors="coerce")
+
+            # Lags
+            for lag in range(1, max_lag + 1):
+                feats[f'exog_{t}_lag{lag}'] = s.shift(lag)
+
+            s_shifted = s.shift(1)  # Use past values for rolling
+
+            # Rolling stats
+            feats[f'exog_{t}_rollmean_4'] = s_shifted.rolling(4, min_periods=1).mean()
+            feats[f'exog_{t}_rollmean_8'] = s_shifted.rolling(8, min_periods=1).mean()
+            feats[f'exog_{t}_rollstd_4'] = s_shifted.rolling(4, min_periods=1).std()
+
+            # Differences & pct change
+            feats[f'exog_{t}_diff1'] = s_shifted.diff(1)
+            feats[f'exog_{t}_pct1'] = s_shifted.pct_change(1)
+
+        # Fill NaNs with 0 (consistent with training)
+        feats = feats.fillna(0.0)
+        return feats
+
+    # Create target dataframe with historical + future (future will be filled iteratively)
+    target_data = pd.DataFrame(index=combined_index)
+    for t in all_targets:
+        if t in df.columns:
+            target_data[t] = df[t].reindex(combined_index)
+        else:
+            target_data[t] = 0.0
+    
+    # Generate lag/rolling features
+    lag_features = _build_target_lag_roll(target_data, all_targets, max_lag)
+    
+    # Combine all features
+    X_work = pd.concat([X_work, lag_features], axis=1)
+    
+    # Fill any remaining NaNs
+    X_work = X_work.fillna(0.0)
+
+    # Return only the future rows requested
+    X_next_updated = X_work.reindex(X_next.index).copy()
+
+    logging.debug(f"X_next cols after update: {list(X_next_updated.columns)}")
+    logging.debug(f"X_next shape: {X_next_updated.shape}")
+    logging.debug("=== update_features_consistent END ===")
+    
+    return X_next_updated
+
+
+def forecast_with_saved_models(
+    base_df: pd.DataFrame,
+    model_store: dict,
+    features_store: dict,
+    X_next: pd.DataFrame,
+    FORECAST_WEEKS: int,
+    TARGET_COLUMNS: list,
+    start_date: pd.Timestamp = None,
+    max_lag: int = 5,
+    LOOKBACK: int = 8
+) -> pd.DataFrame:
     """
-    Multi-target forecasting compatible with models saved via save_model and build_best_models.
-    Handles single, hybrid, and meta-ensemble models with robust feature alignment.
+    FIXED: Multi-target iterative forecasting with consistent feature generation.
     """
     import logging
     import numpy as np
     import pandas as pd
-    from collections import defaultdict
-    import json
 
     logging.debug("=== Starting forecast_with_saved_models ===")
 
     df = base_df.copy()
     all_forecasts = []
-    single_targets = []
-    meta_targets = []
-    model_store = {}
-    missing_features_summary = defaultdict(set)
 
-    # ---- metrics helper ----
-    def evaluate_model(y_true, y_pred) -> dict:
-        from sklearn.metrics import r2_score, mean_absolute_error, mean_squared_error
+    if start_date is None:
+        current_date = df.index[-1] + pd.Timedelta(weeks=1)
+    else:
+        current_date = start_date
 
-        y_true = np.asarray(y_true)
-        y_pred = np.asarray(y_pred)
-        mask = np.isfinite(y_true) & np.isfinite(y_pred)
+    # -------------------------
+    # Forecast loop
+    # -------------------------
+    for week in range(FORECAST_WEEKS):
+        logging.debug(f"\n=== Forecasting week {week+1}/{FORECAST_WEEKS}, date: {current_date} ===")
+        week_forecast = {}
 
-        if mask.sum() == 0:
-            return {"r2": np.nan, "mae": np.nan, "rmse": np.nan, "corr": np.nan, "mape": np.nan}
+        # Create single-row X_next for this week
+        X_next_week = pd.DataFrame(index=[current_date])
+        
+        # FIXED: Use consistent feature generation
+        X_next_week = update_features_consistent(df, X_next_week, TARGET_COLUMNS, max_lag=max_lag)
 
-        y_true, y_pred = y_true[mask], y_pred[mask]
-        out = {}
+        for target in TARGET_COLUMNS:
+            model_obj = model_store.get(target)
+            if model_obj is None:
+                logging.error(f"[{target}] Model not found in model_store")
+                week_forecast[target] = df[target].iloc[-1] if len(df) > 0 else 0.0
+                continue
 
-        try:
-            out["r2"] = r2_score(y_true, y_pred) if np.std(y_true) > 1e-8 else np.nan
-        except:
-            out["r2"] = np.nan
-        try:
-            out["mae"] = mean_absolute_error(y_true, y_pred)
-        except:
-            out["mae"] = np.nan
-        try:
-            out["rmse"] = np.sqrt(mean_squared_error(y_true, y_pred))
-        except:
-            out["rmse"] = np.nan
-        try:
-            out["corr"] = np.corrcoef(y_true, y_pred)[0, 1] if np.std(y_pred) > 1e-8 else np.nan
-        except:
-            out["corr"] = np.nan
-        try:
-            nz = np.abs(y_true) > 1e-8
-            out["mape"] = np.mean(np.abs((y_true[nz] - y_pred[nz]) / y_true[nz])) * 100 if np.any(nz) else np.nan
-        except:
-            out["mape"] = np.nan
+            is_meta = isinstance(model_obj, dict) and "meta_model" in model_obj and "base_models" in model_obj
 
-        return out
+            # Get features for this target
+            expected_features = features_store.get(target, [])
+            
+            # Ensure all expected features exist
+            for feat in expected_features:
+                if feat not in X_next_week.columns:
+                    X_next_week[feat] = 0.0
+            
+            # Extract features for this target
+            X_step = X_next_week[expected_features].copy()
+            X_step = X_step.fillna(0.0)
 
-    # ---- main forecast loop ----
-    try:
-        for week in range(FORECAST_WEEKS):
-            logging.debug(f"\n=== Forecasting week {week+1}/{FORECAST_WEEKS} ===")
-            week_forecast = {}
+            logging.debug(f"[{target}] Using features: {expected_features[:5]}...({len(expected_features)} total)")
+            logging.debug(f"[{target}] X_step shape: {X_step.shape}")
 
-            # ---- create features for the next week iteratively ----
-            if week == 0:
-                last_known = df.iloc[[-1]].copy()
-            else:
-                next_index = df.index[-1] + pd.Timedelta(weeks=1)
-                week_forecast_complete = {
-                    col: week_forecast.get(col, df[col].iloc[-1]) for col in TARGET_COLUMNS
-                }
-                last_known = pd.DataFrame([week_forecast_complete], index=[next_index])
-
-            # Append to df so next iteration uses updated history
-            df = pd.concat([df, last_known])
-            X_next, *_ = create_features_combined(df, last_known, targets=TARGET_COLUMNS)
-            current_date = df.index[-1] + pd.Timedelta(weeks=1)
-
-            # ---- Imputer all-NaN warning ----
-            nan_cols = X_next.columns[X_next.isna().all()].tolist()
-            if nan_cols:
-                logging.warning(f"All-NaN features in X_next: {nan_cols}")
-            for c in nan_cols:
-                X_next[c] = 0.0
-
-            # ---- load models ----
-            for target in TARGET_COLUMNS:
+            # -------------------------
+            # Single/Hybrid models
+            # -------------------------
+            if not is_meta:
                 try:
-                    model_name, model_obj, features = load_model(target)
-                    if not features:
-                        if hasattr(model_obj, "feature_names_in_"):
-                            features = list(model_obj.feature_names_in_)
-                        elif hasattr(model_obj, "features"):
-                            features = list(model_obj.features)
-                        else:
-                            features = []
-
-                    model_store[target] = (model_name, model_obj, features)
-
-                    # Ensure all features exist + no all-NaN
-                    for f in features:
-                        if f not in X_next.columns:
-                            X_next[f] = 0.0
-                        elif X_next[f].isna().all():
-                            X_next[f] = 0.0
-
-                    X_target_df = X_next[features]
-
-                    logging.debug(
-                        f"[{target}] Feature alignment | expected={len(features)} | "
-                        f"actual={X_target_df.shape[1]}"
-                    )
-                    logging.debug(f"[{target}] Expected features: {features}")
-                    logging.debug(f"[{target}] X_target_df columns: {list(X_target_df.columns)}")
-
-                    # Detect meta-ensemble
-                    if isinstance(model_obj, dict) and "meta_model" in model_obj and "base_models" in model_obj:
-                        meta_targets.append(target)
-                    else:
-                        single_targets.append(target)
-
-                except FileNotFoundError:
-                    logging.error(f"Model file not found for '{target}', using last known value.")
-                    week_forecast[target] = float(df[target].iloc[-1])
-
-            # -------- single/hybrid models --------
-            for target in single_targets:
-                try:
-                    model_name, model_obj, features = model_store[target]
-                    X_target_df = X_next.copy()
-
-                    # Ensure all required features exist + order
-                    for f in features:
-                        if f not in X_target_df.columns:
-                            missing_features_summary[target].add(f)
-                            X_target_df[f] = df[f].mean() if f in df.columns else 0.0
-
-                    fill_means = {f: (df[f].mean() if f in df.columns else 0.0) for f in features}
-                    X_input = X_target_df.reindex(columns=features).iloc[-1:].copy()
-                    for f in features:
-                        if X_input[f].isna().any():
-                            X_input[f].fillna(fill_means[f], inplace=True)
-
-                    # Convert datetimes/objects to numeric
-                    for col in X_input.columns:
-                        if np.issubdtype(X_input[col].dtype, np.datetime64):
-                            X_input[col] = X_input[col].view(np.int64)
-                        elif X_input[col].dtype == "O":
-                            X_input[col] = pd.to_numeric(X_input[col], errors="coerce").fillna(0.0)
-
-                    logging.debug(f"[{target}] X_input shape: {X_input.shape}, columns: {list(X_input.columns)}")
-                    logging.debug(f"[{target}] X_input values: {X_input.values}")
-
-                    pred = predict(model_name, model_obj, X_input.to_numpy(), expected_features=features)
-                    logging.debug(f"[{target}] Prediction raw output: {pred} (type: {type(pred)})")
-
-                    # Flatten to scalar
-                    if isinstance(pred, dict):
-                        preds = [float(np.array(v).flatten()[-1]) for v in pred.values() if np.array(v).size > 0]
-                        pred = np.mean(preds) if preds else float(df[target].iloc[-1])
-                    elif isinstance(pred, (list, pd.Series, np.ndarray)):
-                        arr = np.array(pred).flatten()
-                        pred = float(arr[-1]) if arr.size > 0 else float(df[target].iloc[-1])
-                    else:
-                        pred = float(pred)
-
-                    logging.debug(f"[{target}] Final prediction used: {pred}")
-                    week_forecast[target] = pred
-                    metrics = evaluate_model([df[target].iloc[-1]], [pred])
-                    logging.info(f"Week {week+1} | Target '{target}' | Metrics: {metrics}")
-
+                    pred = predict(target, model_obj, X_step, expected_features=expected_features, iterative_step=week+1, LOOKBACK=LOOKBACK)
+                    week_forecast[target] = float(pred[-1]) if pred.size > 0 else df[target].iloc[-1]
+                    logging.debug(f"[{target}] Single/Hybrid prediction: {week_forecast[target]}")
                 except Exception as e:
-                    logging.warning(f"Failed to forecast '{target}' at week {week+1}: {e}")
-                    week_forecast[target] = float(df[target].iloc[-1])
+                    logging.error(f"[{target}] Single/Hybrid predict failed: {e}")
+                    week_forecast[target] = df[target].iloc[-1]
 
-            # -------- meta-ensemble models --------
-            for target in meta_targets:
-                meta_ensemble_debug = {}
-                try:
-                    model_name, model_obj, features = model_store[target]
-                    X_target_df = X_next.copy()
-                    base_preds = []
+            # -------------------------
+            # Meta-ensemble models
+            # -------------------------
+            else:
+                meta_model = model_obj["meta_model"]
+                base_models = model_obj.get("base_models", {})
+                base_features = model_obj.get("base_features", {})
 
-                    # --- Base model predictions ---
-                    for base_name, base_model in model_obj.get("base_models", {}).items():
-                        base_features = model_obj.get("base_features", {}).get(base_name, [])
-                        meta_ensemble_debug[base_name] = {
-                            "base_features": base_features,
-                            "X_target_df_columns": list(X_target_df.columns)
-                        }
+                base_preds = []
 
-                        X_base = X_target_df.copy()
-                        for f in base_features:
-                            if f not in X_base.columns:
-                                X_base[f] = df[f].iloc[-1] if f in df.columns else 0.0
-                            elif X_base[f].isna().all():
-                                X_base[f] = df[f].iloc[-1] if f in df.columns else 0.0
+                for name, submodel in base_models.items():
+                    if submodel is None:
+                        logging.warning(f"[{target}] Base model '{name}' is None, skipping")
+                        base_preds.append(np.array([0.0]))
+                        continue
+                        
+                    # Get features specific to this base model
+                    model_features = base_features.get(name, expected_features)
+                    
+                    # Ensure all model features exist
+                    for feat in model_features:
+                        if feat not in X_next_week.columns:
+                            X_next_week[feat] = 0.0
+                    
+                    X_base = X_next_week[model_features].copy().fillna(0.0)
 
-                        X_base = X_base.reindex(columns=base_features).iloc[-1:].copy()
-                        for f in base_features:
-                            if X_base[f].isna().any():
-                                X_base[f].fillna(df[f].iloc[-1] if f in df.columns else 0.0, inplace=True)
+                    try:
+                        # -------------------------
+                        # LSTM
+                        # -------------------------
+                        if hasattr(submodel, "layers") and any("lstm" in l.__class__.__name__.lower() for l in submodel.layers):
+                            # Use the feature names stored on the model during training
+                            if hasattr(submodel, "feature_names"):
+                                lstm_features = submodel.feature_names
+                                logging.debug(f"[{target}] LSTM '{name}' using stored features: {lstm_features}")
+                            else:
+                                # Fallback to model_features if no stored features
+                                lstm_features = model_features
+                                logging.warning(f"[{target}] LSTM '{name}' no stored features, using model_features")
+                            
+                            # Ensure all LSTM features exist in the current data
+                            available_features = [f for f in lstm_features if f in X_next_week.columns]
+                            if len(available_features) != len(lstm_features):
+                                missing_features = set(lstm_features) - set(available_features)
+                                logging.warning(f"[{target}] LSTM '{name}' missing features: {missing_features}")
+                                # Use available features only
+                                lstm_features = available_features
+                            
+                            if lstm_features:
+                                # Get historical data for LSTM sequence
+                                hist_features = df[lstm_features].iloc[-LOOKBACK:].copy().fillna(0.0)
 
-                        # Convert objects/datetimes to numeric
-                        for col in X_base.columns:
-                            if np.issubdtype(X_base[col].dtype, np.datetime64):
-                                X_base[col] = X_base[col].view(np.int64)
-                            elif X_base[col].dtype == "O":
-                                X_base[col] = pd.to_numeric(X_base[col], errors="coerce").fillna(0.0)
+                                # Pad if not enough history
+                                if len(hist_features) < LOOKBACK:
+                                    pad_len = LOOKBACK - len(hist_features)
+                                    pad_df = pd.DataFrame(0.0, index=range(pad_len), columns=hist_features.columns)
+                                    hist_features = pd.concat([pad_df, hist_features], ignore_index=True)
 
-                        # Predict base model
-                        try:
-                            pred_base = predict(base_name, base_model, X_base.to_numpy(), expected_features=base_features)
-                            arr = np.array(pred_base).flatten()
-                            pred_base = float(arr[-1]) if arr.size > 0 else float(df[target].iloc[-1])
-                        except Exception as e:
-                            logging.warning(f"[{target}][{base_name}] base prediction failed: {e}")
-                            pred_base = float(df[target].iloc[-1])
+                                # Create current step features
+                                current_features = X_next_week[lstm_features].copy().fillna(0.0)
 
-                        logging.debug(
-                            f"[{target}][{base_name}] base prediction = {pred_base}, "
-                            f"features used = {list(X_base.columns)}, "
-                            f"X_base.values = {X_base.values.tolist()}"
-                        )
+                                # Create sequence
+                                X_seq = np.vstack([hist_features.values, current_features.values])[-LOOKBACK:]
+                                X_seq = X_seq.reshape(1, LOOKBACK, len(lstm_features))
+
+                                pred_base = submodel.predict(X_seq, verbose=0).flatten()
+
+                                if hasattr(submodel, "scaler_y"):
+                                    pred_base = submodel.scaler_y.inverse_transform(pred_base.reshape(-1, 1)).flatten()
+
+                                logging.debug(f"[{target}] LSTM '{name}' prediction: {pred_base}")
+                            else:
+                                logging.error(f"[{target}] LSTM '{name}' has no valid features")
+                                pred_base = np.array([0.0])
+
+                        # ARIMA
+                        elif name.upper() == "ARIMA":
+                            exog_names = getattr(submodel, "exog_names", [])
+                            if exog_names:
+                                # Ensure exog columns exist
+                                for col in exog_names:
+                                    if col not in X_base.columns:
+                                        X_base[col] = 0.0
+                                exog_pred = X_base[exog_names].fillna(0.0).to_numpy()
+                                logging.debug(f"[{target}] ARIMA exog shape: {exog_pred.shape}")
+                            else:
+                                exog_pred = None
+
+                            pred_base = submodel.predict(n_periods=1, X=exog_pred)
+                            pred_base = np.array(pred_base).flatten()
+                            logging.debug(f"[{target}] ARIMA '{name}' prediction: {pred_base}")
+
+                        # SARIMAX
+                        elif name.upper() == "SARIMAX":
+                            exog_names = getattr(submodel, "exog_names", [])
+                            if exog_names:
+                                # Ensure exog columns exist
+                                for col in exog_names:
+                                    if col not in X_base.columns:
+                                        X_base[col] = 0.0
+                                exog_pred = X_base[exog_names].fillna(0.0).to_numpy()
+                                logging.debug(f"[{target}] SARIMAX exog shape: {exog_pred.shape}")
+                            else:
+                                exog_pred = None
+                                logging.debug(f"[{target}] SARIMAX has no exogenous features.")
+
+                            pred_base = submodel.get_forecast(steps=1, exog=exog_pred).predicted_mean
+                            pred_base = np.array(pred_base).flatten()
+                            logging.debug(f"[{target}] SARIMAX '{name}' prediction: {pred_base}")
+
+                        # Other regressors
+                        else:
+                            pred_base = predict(name, submodel, X_base, expected_features=model_features, iterative_step=week+1).flatten()
+                            logging.debug(f"[{target}] Other model '{name}' prediction: {pred_base}")
+
                         base_preds.append(pred_base)
 
-                    if not base_preds:
-                        logging.warning(f"[{target}] base_preds empty, filling with last known value")
-                        base_preds = [float(df[target].iloc[-1])]
-
-                    # --- Prepare meta input ---
-                    meta_in = np.array([base_preds], dtype=float)
-                    meta_ensemble_debug["base_preds"] = base_preds
-                    meta_ensemble_debug["meta_in"] = meta_in.tolist()
-
-                    # --- Meta-model prediction ---
-                    try:
-                        if meta_in.shape[1] == 0:
-                            logging.warning(f"[{target}] meta_in has zero columns, using last known value")
-                            meta_pred = pd.Series([float(df[target].iloc[-1])] * len(X_base), index=X_base.index)
-                        else:
-                            meta_pred_values = model_obj["meta_model"].predict(meta_in)
-                            logging.debug(f"[{target}] meta_model raw output = {meta_pred_values}")
-                            meta_pred_values = np.nan_to_num(meta_pred_values, nan=float(df[target].iloc[-1]))
-                            meta_pred = pd.Series(meta_pred_values, index=X_base.index)
-
-                        week_forecast[target] = float(meta_pred.iloc[0]) if len(meta_pred) == 1 else float(meta_pred.iloc[-1])
-
                     except Exception as e:
-                        logging.error(f"[{target}] Meta-model prediction failed: {e}", exc_info=True)
-                        week_forecast[target] = float(df[target].iloc[-1])
+                        logging.error(f"[{target}] Base model '{name}' failed: {e}")
+                        base_preds.append(np.array([df[target].iloc[-1] if len(df) > 0 else 0.0]))
 
-                    # Debug logging
-                    meta_ensemble_debug["meta_pred"] = week_forecast[target]
-                    logging.debug(f"[{target}] Meta-ensemble output for week {week+1}: {week_forecast[target]}")
+                # Combine base predictions for meta-model
+                if not base_preds:
+                    logging.error(f"[{target}] No valid base predictions")
+                    week_forecast[target] = df[target].iloc[-1] if len(df) > 0 else 0.0
+                    continue
 
+                try:
+                    # Align predictions
+                    n_meta_features = getattr(meta_model, 'n_features_in_', len(base_preds))
+                    base_preds_aligned = []
+                    
+                    for bp in base_preds:
+                        if len(bp) > 0:
+                            base_preds_aligned.append(float(bp[0]))
+                        else:
+                            base_preds_aligned.append(0.0)
+                    
+                    # Pad or truncate to match expected features
+                    while len(base_preds_aligned) < n_meta_features:
+                        base_preds_aligned.append(0.0)
+                    base_preds_aligned = base_preds_aligned[:n_meta_features]
+                    
+                    meta_input = np.array(base_preds_aligned).reshape(1, -1)
+                    meta_pred = meta_model.predict(meta_input)
+                    week_forecast[target] = float(meta_pred[0])
+                    
+                    logging.debug(f"[{target}] Meta prediction: {week_forecast[target]}")
+                    
                 except Exception as e:
-                    logging.error(f"[{target}] Failed to forecast meta target at week {week+1}: {e}", exc_info=True)
-                    week_forecast[target] = float(df[target].iloc[-1])
-                finally:
-                    dump_str = json.dumps(meta_ensemble_debug, indent=2, default=str)
-                    msg = f"[{target}] META-ENSEMBLE STRUCTURE DEBUG (week {week+1}):\n{dump_str}\n{'='*80}\n"
-                    logging.debug(msg)
-                    print(msg, flush=True)
-                    with open("meta_ensemble_debug.log", "a") as f:
-                        f.write(msg + "\n")
+                    logging.error(f"[{target}] Meta-model predict failed: {e}")
+                    week_forecast[target] = df[target].iloc[-1] if len(df) > 0 else 0.0
 
-            # ---- ensure all targets present and save weekly forecast ----
-            week_forecast = ensure_all_targets_present(week_forecast)
-            week_forecast["date"] = current_date
-            week_forecast = {k: week_forecast.get(k, np.nan) for k in list(TARGET_COLUMNS) + ["date"]}
-            all_forecasts.append(week_forecast)
-            df.loc[current_date] = week_forecast
-            df = update_lag_features(df, TARGET_COLUMNS)
-            df.loc[current_date] = week_forecast
+        # -------------------------
+        # Append forecast & update df
+        # -------------------------
+        week_forecast["date"] = current_date
+        all_forecasts.append(week_forecast)
 
-        # --- build final forecast dataframe ---
-        forecast_df = pd.DataFrame(all_forecasts)
-        forecast_df.set_index("date", inplace=True)
+        # IMPORTANT: Update df with forecasted values for next iteration
+        new_row = pd.Series(week_forecast, name=current_date)[TARGET_COLUMNS]
+        df = pd.concat([df, new_row.to_frame().T])
+        
+        # Increment to next week
+        current_date += pd.Timedelta(weeks=1)
 
-    except Exception as e:
-        logging.error("Multi-target forecast failed: %s", e, exc_info=True)
-        raise
-
-    logging.info(f"Final forecast_df shape: {forecast_df.shape}, columns: {list(forecast_df.columns)}")
-    for i, row in enumerate(all_forecasts[:3]):
-        logging.info(f"Sample forecast row {i}: {row}")
-
+    forecast_df = pd.DataFrame(all_forecasts).set_index("date")
+    
+    logging.debug(f"Forecast completed: {forecast_df.shape}")
     return forecast_df
-

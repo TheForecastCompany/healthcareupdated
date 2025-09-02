@@ -113,6 +113,10 @@ def run_lstm(
         ])
         model.compile(optimizer='adam', loss='mse')
         model.fit(Xs_train, ys_train, epochs=LSTM_EPOCHS, batch_size=LSTM_BATCH, verbose=0)
+        
+        # Store feature information on the model for prediction
+        model.feature_names = available_features
+        model.scaler_y = scaler_y
     except Exception as e:
         logging.error(f"LSTM training failed for {target}: {e}")
         mean_val = float(y_train_raw.mean())

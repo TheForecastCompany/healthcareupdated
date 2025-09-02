@@ -148,21 +148,35 @@ def wrap_hybrid(train_X, test_X, y_train, y_test, features, target, residual_mod
     return ml_model, preds, metadata_out
 
 def wrap_meta(train_X, test_X, y_train, y_test, features, target, base_preds: dict):
+    """
+    Train a meta-ensemble on base model predictions.
+    Returns:
+        model_dict   -> {"meta_model": trained meta-model}
+        meta_preds   -> pd.Series aligned to y_test
+        meta_out     -> dict with metrics, features_used (column order), base_preds
+        all_idx      -> pd.Index used for alignment
+        aligned_base_preds -> pd.DataFrame of aligned base predictions
+    """
     # Run meta-ensemble
     metrics, meta_preds, meta_model, all_idx, aligned_base_preds = run_meta_ensemble(base_preds, y_train)
 
     # Align predictions with y_test and ensure no NaNs
     meta_preds = safe_preds(meta_preds.reindex(y_test.index, fill_value=0.0), y_test)
 
-    # Include base predictions in metadata
+    # Ensure base_preds is a DataFrame for consistent column ordering
+    aligned_base_df = pd.DataFrame(aligned_base_preds, index=all_idx)
+
+    # Include metadata
     meta_out = {
         "metrics": metrics,
-        "features_used": list(base_preds.keys()),
-        "base_preds": aligned_base_preds
+        # Record exact column order used for training the meta-model
+        "features_used": list(aligned_base_df.columns),
+        "base_preds": aligned_base_df
     }
 
-    # Return model dict, predictions, metadata, and optionally the aligned base_preds if needed
-    return {"meta_model": meta_model}, meta_preds, meta_out, all_idx, aligned_base_preds
+    # Return everything needed
+    return {"meta_model": meta_model}, meta_preds, meta_out, all_idx, aligned_base_df
+
 
 
 

@@ -76,40 +76,34 @@ def save_model(target: str, best_model_name: str, best_model: Any, features: lis
 
 def load_model(target: str) -> tuple[str, Any, list[str]]:
     """Load model, name, and features (supports Keras, sklearn, hybrid, meta-ensemble)."""
-    import os, logging, joblib
-    base_path = os.path.join(MODEL_DIR, f"{target}_best_model")
-    meta_path = base_path + "_meta.pkl"
+    import os, glob, logging, joblib
+    
+    pattern = os.path.join(MODEL_DIR, f"{target}_best_model_*.pkl")
+    matches = glob.glob(pattern)
+    if not matches:
+        raise FileNotFoundError(f"No saved model found for {target}")
+    
+    # If multiple matches exist, pick the most recent
+    pkl_path = max(matches, key=os.path.getmtime)
+    payload = joblib.load(pkl_path)
 
-    try:
-        if os.path.exists(meta_path):
-            payload = joblib.load(meta_path)
-        else:
-            pkl_path = base_path + ".pkl"
-            if not os.path.exists(pkl_path):
-                raise FileNotFoundError(f"Model file not found for {target}")
-            payload = joblib.load(pkl_path)
+    if not isinstance(payload, dict):
+        raise ValueError("Loaded payload must be a dictionary")
+    if not all(k in payload for k in ["target", "model_name", "model", "features"]):
+        raise ValueError("Payload missing required keys")
 
-        if not isinstance(payload, dict):
-            raise ValueError("Loaded payload must be a dictionary")
-        if not all(k in payload for k in ["target", "model_name", "model", "features"]):
-            raise ValueError("Payload missing required keys")
+    model = payload["model"]
 
-        model = payload["model"]
+    # --- Keras handling ---
+    if model is None and "keras_path" in payload:
+        from tensorflow.keras.models import load_model
+        model = load_model(payload["keras_path"])
 
-        # --- Keras handling ---
-        if model is None and "keras_path" in payload:
-            from tensorflow.keras.models import load_model
-            model = load_model(payload["keras_path"])
+    # --- Meta-ensemble validation ---
+    if isinstance(model, dict) and all(k in model for k in ["meta_model", "base_models", "base_features"]):
+        logging.debug(f"[load_model] Loaded meta-ensemble for '{target}' with keys: {list(model.keys())}")
 
-        # --- Meta-ensemble validation ---
-        if isinstance(model, dict) and all(k in model for k in ["meta_model", "base_models", "base_features"]):
-            logging.debug(f"[load_model] Loaded meta-ensemble for '{target}' with keys: {list(model.keys())}")
-
-        return payload["model_name"], model, payload["features"]
-
-    except Exception as e:
-        logging.error(f"Failed to load model for {target}: {e}", exc_info=True)
-        raise
+    return payload["model_name"], model, payload["features"]
 
 def is_hybrid(model_name: str) -> bool:
     return "hybrid" in model_name.lower() or "meta-ensemble" in model_name.lower()
@@ -119,164 +113,176 @@ def predict(
     model_name: str,
     model: 'Union[Any, dict]',
     X: 'pd.DataFrame',
-    expected_features: list[str]
+    expected_features: list[str],
+    iterative_step: int | None = None,
+    lookback: int = 8
 ) -> np.ndarray:
     """
     Unified predict interface for single, hybrid, and meta-ensemble models.
-    Always returns a flat numpy array of predictions.
-    Adds debug logging and guards against empty predictions and feature mismatch.
+    - Fully compatible with iterative forecasting features (lags, rolling, exog).
+    - Ensures ARIMA/SARIMAX receive correct exog columns.
+    - Handles LSTM input reshaping and scaler inversion.
+    - Returns a flat numpy array of predictions.
+    - Includes extensive debug logging, with optional iterative-step context.
     """
     import logging
     import numpy as np
 
+    step_info = f" [iterative step {iterative_step}]" if iterative_step is not None else ""
+
     # -----------------------------
-    # Feature Alignment
+    # Feature alignment
     # -----------------------------
     if isinstance(X, pd.DataFrame):
         for f in expected_features:
             if f not in X.columns:
-                X[f] = 0
+                X[f] = 0.0
         X = X[expected_features]
-    elif isinstance(X, dict):
-        for k in X:
-            for f in expected_features:
-                if f not in X[k].columns:
-                    X[k][f] = 0
-            X[k] = X[k][expected_features]
 
-    logging.debug(
-        f"[predict] model_name={model_name}, "
-        f"X shape={getattr(X, 'shape', None)}, "
-        f"expected_features={expected_features}"
-    )
+    logging.debug(f"[predict]{step_info} model_name={model_name}, X shape={X.shape}, expected_features={expected_features}")
+    logging.debug(f"[predict]{step_info} X sample:\n{X.head()}")
 
     # -----------------------------
-    # META-ENSEMBLE
+    # Meta-Ensemble
     # -----------------------------
     if "meta-ensemble" in model_name.lower() and isinstance(model, dict):
+        meta_model = model.get("meta_model")
         base_models = model.get("base_models", {})
-        meta_model = model.get("meta_model", None)
         base_features = model.get("base_features", {})
         base_preds = []
 
         for name, submodel in base_models.items():
             feats = base_features.get(name, expected_features)
-            x_base = X[feats] if isinstance(X, pd.DataFrame) else X.get(name, X)
+            x_base = X.reindex(columns=feats, fill_value=0)
 
-            logging.debug(
-                f"[predict] Base model '{name}' type: {type(submodel)}, "
-                f"x_base shape: {getattr(x_base, 'shape', None)}, "
-                f"expected feats: {feats}, "
-                f"x_base columns: {getattr(x_base, 'columns', None)}"
-            )
-
-            # Check for missing or all-NaN columns
-            if isinstance(x_base, pd.DataFrame):
-                nan_cols = x_base.columns[x_base.isna().all()].tolist()
-                if nan_cols:
-                    logging.warning(f"[predict] Base model '{name}' x_base has all-NaN columns: {nan_cols}")
-            if x_base.shape[1] == 0:
-                logging.warning(f"[predict] Base model '{name}' x_base has zero columns, skipping.")
-                base_preds.append(np.zeros(x_base.shape[0]))
-                continue
-            if not hasattr(submodel, "predict"):
-                logging.warning(f"[predict] Base model '{name}' has no predict method, skipping.")
-                base_preds.append(np.zeros(x_base.shape[0]))
-                continue
+            logging.debug(f"[predict]{step_info} Base model '{name}' using features: {feats}")
+            logging.debug(f"[predict]{step_info} x_base shape: {x_base.shape}, sample:\n{x_base.head()}")
 
             try:
-                pred = submodel.predict(x_base)
+                # ---- LSTM handling ----
+                if hasattr(submodel, "layers") and any("lstm" in l.__class__.__name__.lower() for l in submodel.layers):
+                    lookback = min(getattr(submodel, "lookback", 1), len(X))
+                    X_seq = x_base.values[-lookback:].reshape(1, lookback, len(feats))
+                    logging.debug(f"[predict]{step_info} LSTM X_seq shape: {X_seq.shape}")
+                    pred_base = submodel.predict(X_seq, verbose=0).flatten()
+                    if hasattr(submodel, "scaler_y"):
+                        pred_base = submodel.scaler_y.inverse_transform(pred_base.reshape(-1, 1)).flatten()
+                    logging.debug(f"[predict]{step_info} LSTM prediction: {pred_base}")
+
+                # ---- ARIMA ----
+                elif name.upper() == "ARIMA":
+                    exog_pred = None
+                    # Check if the model was originally fitted with exogenous features
+                    if hasattr(submodel, "exog_names") and submodel.exog_names:
+                        # Re-align features to ensure all required exog columns exist
+                        exog_names = submodel.exog_names
+                        x_base_reindexed = x_base.reindex(columns=exog_names, fill_value=0.0)
+                        exog_pred = x_base_reindexed.values
+                        logging.debug(f"[predict]{step_info} ARIMA exog shape: {exog_pred.shape}")
+                        pred_base = submodel.predict(n_periods=1, X=exog_pred).flatten()
+                    else:
+                        logging.debug(f"[predict]{step_info} ARIMA has no exogenous features")
+                        pred_base = submodel.predict(n_periods=1).flatten()
+                    
+                    logging.debug(f"[predict]{step_info} ARIMA prediction: {pred_base}")
+
+                # ---- SARIMAX ----
+                elif name.upper() == "SARIMAX":
+                    exog = None
+                    if hasattr(submodel, "exog_names") and submodel.exog_names:
+                        for c in submodel.exog_names:
+                            if c not in x_base.columns:
+                                x_base[c] = 0.0
+                            else:
+                                x_base[c] = x_base[c].fillna(0.0)
+                        exog = x_base[submodel.exog_names].values
+                        logging.debug(f"[predict]{step_info} SARIMAX exog columns: {submodel.exog_names}, shape: {exog.shape}")
+                        logging.debug(f"[predict]{step_info} SARIMAX exog sample:\n{exog[-5:]}")
+                    pred_base = submodel.get_forecast(steps=1, exog=exog).predicted_mean.flatten()
+                    logging.debug(f"[predict]{step_info} SARIMAX prediction: {pred_base}")
+
+                # ---- Other models ----
+                else:
+                    # For LightGBM and other models that expect feature names
+                    if hasattr(submodel, 'feature_names_') and hasattr(x_base, 'columns'):
+                        # Ensure DataFrame has correct column names
+                        x_base_df = x_base.copy()
+                        if not x_base_df.columns.equals(submodel.feature_names_):
+                            x_base_df = x_base_df.reindex(columns=submodel.feature_names_, fill_value=0.0)
+                        pred_base = np.array(submodel.predict(x_base_df)).flatten()
+                    else:
+                        pred_base = np.array(submodel.predict(x_base)).flatten()
+                    logging.debug(f"[predict]{step_info} Other model '{name}' prediction: {pred_base}")
+
+                base_preds.append(pred_base)
+
             except Exception as e:
-                logging.warning(f"[predict] Base model '{name}' failed, trying xgboost fallback: {e}")
-                try:
-                    import xgboost as xgb
-                    pred = submodel.predict(xgb.DMatrix(x_base))
-                except Exception as e2:
-                    logging.error(f"[predict] Base model '{name}' xgboost fallback failed: {e2}")
-                    base_preds.append(np.zeros(x_base.shape[0]))
-                    continue
+                logging.error(f"[predict]{step_info} Base model '{name}' failed: {e}")
+                base_preds.append(np.zeros(x_base.shape[0]))
 
-            arr = np.array(pred).flatten()
-            logging.debug(f"[predict] Base model '{name}' pred shape: {arr.shape}, values: {arr}")
-            base_preds.append(arr if arr.size > 0 else np.zeros(x_base.shape[0]))
-
-        if not base_preds or any(len(bp) == 0 for bp in base_preds):
-            logging.warning(f"[predict] No valid base_preds for meta-ensemble '{model_name}', returning zeros.")
-            return np.zeros((X.shape[0],))
-
+        # Stack base predictions for meta model
         try:
             meta_input = np.column_stack(base_preds)
+            logging.debug(f"[predict]{step_info} Meta input shape: {meta_input.shape}, sample:\n{meta_input[:5, :]}")
+            meta_pred = meta_model.predict(meta_input)
+            logging.debug(f"[predict]{step_info} Meta prediction: {meta_pred}")
+            return np.array(meta_pred).flatten()
         except Exception as e:
-            logging.error(f"[predict] np.column_stack failed for meta-ensemble '{model_name}': {e}")
+            logging.error(f"[predict]{step_info} Meta-model predict failed: {e}")
             return np.zeros((X.shape[0],))
 
+    # -----------------------------
+    # Hybrid models
+    # -----------------------------
+    elif "hybrid" in model_name.lower():
+        # Hybrid models return a single residual model, not a dictionary
         try:
-            pred = meta_model.predict(meta_input)
-            arr = np.array(pred).flatten()
-            logging.debug(f"[predict] Meta-model pred shape: {arr.shape}, values: {arr}")
-            return arr if arr.size > 0 else np.zeros((X.shape[0],))
+            x_sub = X.reindex(columns=expected_features, fill_value=0)
+            pred = np.array(model.predict(x_sub)).flatten()
+            logging.debug(f"[predict]{step_info} Hybrid model prediction: {pred}")
+            return pred
         except Exception as e:
-            logging.error(f"[predict] Meta-model predict failed for '{model_name}': {e}")
-            return np.zeros((X.shape[0],))
+            logging.error(f"[predict]{step_info} Hybrid model failed: {e}")
+            return np.zeros(X.shape[0])
 
     # -----------------------------
-    # HYBRID
-    # -----------------------------
-    elif "hybrid" in model_name.lower() and isinstance(model, dict):
-        preds = []
-
-        for name, submodel in model.items():
-            x_sub = X if isinstance(X, pd.DataFrame) else X.get(name, X)
-            logging.debug(f"[predict] Hybrid submodel '{name}' x_sub shape: {getattr(x_sub, 'shape', None)}")
-
-            if not hasattr(submodel, "predict"):
-                logging.warning(f"[predict] Hybrid submodel '{name}' has no predict method, skipping.")
-                preds.append(np.zeros(x_sub.shape[0]))
-                continue
-
-            try:
-                pred = submodel.predict(x_sub)
-            except Exception as e:
-                logging.warning(f"[predict] Hybrid submodel '{name}' failed: {e}")
-                pred = np.zeros(x_sub.shape[0])
-
-            arr = np.array(pred).flatten()
-            logging.debug(f"[predict] Hybrid submodel '{name}' pred shape: {arr.shape}, values: {arr}")
-            preds.append(arr if arr.size > 0 else np.zeros(x_sub.shape[0]))
-
-        if not preds or any(len(p) == 0 for p in preds):
-            logging.warning(f"[predict] No valid preds for hybrid '{model_name}', returning zeros.")
-            return np.zeros((X.shape[0],))
-
-        try:
-            result = np.mean(np.column_stack(preds), axis=1)
-            logging.debug(f"[predict] Hybrid mean pred shape: {result.shape}, values: {result}")
-            return result
-        except Exception as e:
-            logging.error(f"[predict] Hybrid np.column_stack failed: {e}")
-            return np.zeros((X.shape[0],))
-
-    # -----------------------------
-    # SINGLE MODEL
+    # Single model
     # -----------------------------
     else:
         if hasattr(model, "predict"):
-            x_input = X.to_numpy() if isinstance(X, pd.DataFrame) else X
+            x_input = X.to_numpy()
 
-            if len(x_input.shape) == 1:
-                x_input = x_input.reshape(1, -1)
-            elif len(x_input.shape) == 2 and "lstm" in model_name.lower():
-                x_input = x_input.reshape((x_input.shape[0], 1, x_input.shape[1]))
+            # ---- LSTM reshape with lookback awareness ----
+            if "lstm" in model_name.lower() or (
+                hasattr(model, "layers") and any("lstm" in l.__class__.__name__.lower() for l in model.layers)
+            ):
+                lookback = getattr(model, "lookback", 1)
+                lookback = min(lookback, len(X))  # safety in case fewer rows are available
+                x_seq = x_input[-lookback:].reshape(1, lookback, x_input.shape[1])
+                logging.debug(f"[predict]{step_info} LSTM x_seq shape: {x_seq.shape}")
 
-            logging.debug(f"[predict] Single model x_input shape: {x_input.shape}")
+                try:
+                    arr = np.array(model.predict(x_seq, verbose=0)).flatten()
+                    if hasattr(model, "scaler_y"):
+                        arr = model.scaler_y.inverse_transform(arr.reshape(-1, 1)).flatten()
+                    logging.debug(f"[predict]{step_info} LSTM prediction: {arr}")
+                    return arr if arr.size > 0 else np.zeros((x_seq.shape[0],))
+                except Exception as e:
+                    logging.error(f"[predict]{step_info} LSTM predict failed for '{model_name}': {e}")
+                    return np.zeros((x_seq.shape[0],))
 
-            try:
-                pred = model.predict(x_input)
-                arr = np.array(pred).flatten()
-                logging.debug(f"[predict] Single model pred shape: {arr.shape}, values: {arr}")
-                return arr if arr.size > 0 else np.zeros((x_input.shape[0],))
-            except Exception as e:
-                logging.error(f"[predict] Single model predict failed for '{model_name}': {e}")
-                return np.zeros((x_input.shape[0],))
+            # ---- Non-LSTM models ----
+            else:
+                if len(x_input.shape) == 1:
+                    x_input = x_input.reshape(1, -1)
+                logging.debug(f"[predict]{step_info} Single model x_input shape: {x_input.shape}, sample:\n{x_input[:5, :]}")
+                try:
+                    arr = np.array(model.predict(x_input)).flatten()
+                    logging.debug(f"[predict]{step_info} Single model prediction: {arr}")
+                    return arr if arr.size > 0 else np.zeros((x_input.shape[0],))
+                except Exception as e:
+                    logging.error(f"[predict]{step_info} Single model predict failed for '{model_name}': {e}")
+                    return np.zeros((x_input.shape[0],))
         else:
-            raise ValueError(f"Model {model_name} does not have a predict method.")
+            raise ValueError(f"Model '{model_name}' does not have a predict method.")
+

@@ -114,15 +114,7 @@ def run_meta_ensemble(oof_preds_by_model: dict[str, pd.Series], oof_true: pd.Ser
 def select_best(results_dict: dict, target: str, save_dir: str = MODEL_DIR):
     """
     Pick the best model for a given target based on METRIC and save it.
-    Supports models with aligned_preds (Meta-Ensemble) or standard models.
-
-    Returns:
-        best_model_name : str
-        best_result_dict: dict with keys:
-            - 'metrics': dict of evaluation metrics
-            - 'oof_pred': pd.Series of predictions
-            - 'model_obj': trained model object or None
-            - 'aligned_preds': dict[str, pd.Series] (for Meta-Ensemble) or None
+    Adds detailed debugging to understand why mae could be None for hybrid models.
     """
     if not results_dict:
         logging.error(f"[{target}] results_dict is empty")
@@ -142,23 +134,33 @@ def select_best(results_dict: dict, target: str, save_dir: str = MODEL_DIR):
     valid_models = []
     for name, result in results_dict.items():
         try:
-            # Handle both dict-based and legacy tuple-based results
+            logging.debug(f"[{target}] Inspecting model '{name}'")
+
+            # Handle dict-based or legacy tuple results
             if isinstance(result, dict):
                 metrics = {key_map.get(k, k): v for k, v in result.get("metrics", {}).items()}
                 oof_pred = result.get("oof_pred")
                 model_obj = result.get("model_obj")
                 aligned_preds = result.get("aligned_preds", None)
             else:
-                # Legacy tuple support (metrics, oof_pred, model_obj, aligned_preds)
                 metrics = {key_map.get(k, k): v for k, v in result[0].items()}
                 oof_pred = result[1] if len(result) > 1 else None
                 model_obj = result[2] if len(result) > 2 else None
                 aligned_preds = result[3] if len(result) > 3 else None
 
             val = metrics.get(METRIC.lower())
-            logging.debug(f"[{target}] Checking model '{name}', {METRIC}={val}")
+            logging.debug(f"[{target}] Model '{name}' raw metrics: {metrics}, {METRIC}={val}")
+
+            # Check OOF / aligned predictions
+            if oof_pred is not None:
+                logging.debug(f"[{target}] '{name}' oof_pred length={len(oof_pred)}, NaNs={oof_pred.isna().sum()}, infs={(~np.isfinite(oof_pred)).sum()}")
+            if aligned_preds is not None:
+                for k, series in aligned_preds.items():
+                    logging.debug(f"[{target}] '{name}' aligned_preds '{k}' length={len(series)}, NaNs={series.isna().sum()}, infs={(~np.isfinite(series)).sum()}")
+
+            # Validate metric
             if val is None or not np.isfinite(val):
-                logging.debug(f"[{target}] Skipping {name}, invalid {METRIC}: {val}")
+                logging.warning(f"[{target}] Skipping '{name}', invalid {METRIC}: {val}")
                 continue
 
             valid_models.append((name, {
@@ -168,7 +170,7 @@ def select_best(results_dict: dict, target: str, save_dir: str = MODEL_DIR):
                 "aligned_preds": aligned_preds
             }))
         except Exception as e:
-            logging.warning(f"[{target}] Skipping {name}, error checking metrics: {e}", exc_info=True)
+            logging.error(f"[{target}] Skipping '{name}', error checking metrics: {e}", exc_info=True)
 
     if not valid_models:
         logging.error(f"[{target}] No models with valid {METRIC}")
@@ -181,7 +183,7 @@ def select_best(results_dict: dict, target: str, save_dir: str = MODEL_DIR):
         best_model_name, best_result_dict = min(valid_models, key=lambda x: x[1]["metrics"][METRIC.lower()])
 
     best_val = best_result_dict["metrics"][METRIC.lower()]
-    logging.debug(f"[{target}] Best model: {best_model_name} ({METRIC}={best_val:.4f})")
+    logging.debug(f"[{target}] Best model selected: {best_model_name} ({METRIC}={best_val})")
 
     # Save model if available
     model_obj = best_result_dict["model_obj"]
@@ -195,5 +197,3 @@ def select_best(results_dict: dict, target: str, save_dir: str = MODEL_DIR):
             logging.error(f"[{target}] Failed to save model '{best_model_name}': {e}", exc_info=True)
 
     return best_model_name, best_result_dict
-
-

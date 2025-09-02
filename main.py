@@ -8,13 +8,13 @@ from tensorflow.keras.models import Model as KerasModel
 
 from .config import (
     CSV_PATH, FREQ, TARGET_COLUMNS, METRIC, N_SPLITS,
-    MODEL_DIR, FORECAST_WEEKS
+    MODEL_DIR, FORECAST_WEEKS, LOOKBACK
 )
 from .utils.data_prep import auto_format_csv, create_features_combined
 from .core.cross_validation import time_series_cv_predict
 from .core.meta_ensemble import run_meta_ensemble, select_best
 from .utils.save_load import save_model, load_model
-from .core.forecast import forecast_with_saved_models
+from .core.forecast import forecast_with_saved_models, update_features_consistent
 from .core.build_models import build_best_models
 
 # Model backends
@@ -56,17 +56,16 @@ MODEL_FUNCS = {
     "XGBoost": wrap_xgboost,
     "LightGBM": wrap_lightgbm,
     "LSTM": wrap_lstm,
-    "Hybrid_XGB": lambda *a, **k: wrap_hybrid(*a, residual_model="xgb", **k),
-    "Hybrid_LGBM": lambda *a, **k: wrap_hybrid(*a, residual_model="lgbm", **k),
-    "Hybrid_LSTM": lambda *a, **k: wrap_hybrid(*a, residual_model="lstm", **k),
+    "Hybrid-XGBoost": lambda train_X, test_X, y_train, y_test, features, target: wrap_hybrid(train_X, test_X, y_train, y_test, features, target, residual_model="xgb"),
+    "Hybrid-LightGBM": lambda train_X, test_X, y_train, y_test, features, target: wrap_hybrid(train_X, test_X, y_train, y_test, features, target, residual_model="lgbm"),
+    "Hybrid-LSTM": lambda train_X, test_X, y_train, y_test, features, target: wrap_hybrid(train_X, test_X, y_train, y_test, features, target, residual_model="lstm"),
     "Meta-Ensemble": wrap_meta,   # ✅ new addition
 }
 
 
 def _train_for_target(
     df_numeric: pd.DataFrame,
-    target: str,
-    hybrid_residual_models: list[str] = ["xgb", "lgbm", "lstm"]
+    target: str
 ):
     import logging
     import os
@@ -115,32 +114,7 @@ def _train_for_target(
         try:
             logging.info(f"[{target}] Training model: {name}")
 
-            # --- Hybrid models ---
-            if "Hybrid" in name:
-                best_metrics, best_preds, best_model = None, None, None
-                for residual_model in hybrid_residual_models:
-                    try:
-                        model_obj, preds, metrics = wrap_hybrid(
-                            X_full, X_full, y_full, y_full,
-                            feature_names, target, residual_model=residual_model
-                        )
-                        if metrics and (best_metrics is None or
-                                        metrics.get(METRIC, -np.inf) > best_metrics.get(METRIC, -np.inf)):
-                            best_metrics, best_preds, best_model = metrics, preds, model_obj
-                    except Exception as e:
-                        logging.error(f"[{target}] Hybrid residual '{residual_model}' failed: {e}", exc_info=True)
 
-                if best_preds is None:
-                    mean_val = float(y_full.mean() if np.isfinite(y_full.mean()) else 0.0)
-                    best_preds = pd.Series(np.full(len(y_full), mean_val), index=y_full.index)
-                    best_metrics = {}
-                    logging.warning(f"[{target}] All hybrid residual models failed. Using mean fallback.")
-
-                results[name] = (best_metrics, best_preds, best_model)
-                oof_by_model[name] = (y_full, best_preds)
-                model_objs[name] = best_model
-                metrics_by_model[name] = best_metrics
-                continue
 
             # --- Meta-Ensemble ---
             if name == "Meta-Ensemble":
@@ -222,10 +196,10 @@ def _train_for_target(
             keras_path = os.path.join(MODEL_DIR, f"{target}_best_model_keras")
             best_model_obj.save(keras_path, save_format='h5')
             logging.info(f"[{target}] Keras model saved to {keras_path}.h5")
-        else:
-            save_model(target, best_name, best_model_obj, feature_names)
-            logging.info(f"[{target}] Non-Keras model saved to "
-                         f"{os.path.join(MODEL_DIR, f'{target}_best_model.pkl')}")
+        #else:
+            #save_model(target, best_name, best_model_obj, feature_names)
+            #logging.info(f"[{target}] Non-Keras model saved to "
+                         #f"{os.path.join(MODEL_DIR, f'{target}_best_model.pkl')}")
     except Exception as e:
         logging.error(f"[{target}] Failed to save best model '{best_name}': {e}", exc_info=True)
         raise RuntimeError(f"Failed to save best model for target '{target}'") from e
@@ -368,13 +342,81 @@ def _direct_multi_horizon_forecast_tree(
 
 def main():
     """Main function to run the ER admissions forecasting pipeline."""
+    import os
+    import logging
+    import pandas as pd
+    import numpy as np
+    from sklearn.impute import SimpleImputer
+
     logging.info(f">>> Running main from: {__file__}")
+
+    # -------------------------------
+    # Helpers
+    # -------------------------------
+    def infer_model_features(model, all_features):
+        """
+        Best-effort extraction of the feature *names* a model was trained on.
+        Falls back to narrowing by count if names are unavailable.
+        """
+        # FIXED: Handle ARIMA/SARIMAX models specially
+        if hasattr(model, "exog_names"):
+            exog_names = getattr(model, "exog_names", [])
+            if exog_names:
+                return list(exog_names)
+        
+        # Many sklearn models expose the exact names:
+        names = getattr(model, "feature_names_in_", None)
+        if names is not None:
+            return list(names)
+
+        # Some wrappers store names on a nested attribute (common with xgboost/lightgbm wrappers)
+        for attr in ("_Booster", "booster_", "lgbm_model_", "regressor_"):
+            sub = getattr(model, attr, None)
+            if sub is not None:
+                sub_names = getattr(sub, "feature_names_in_", None)
+                if sub_names is not None:
+                    return list(sub_names)
+
+        # Keras models typically don't store names; they only store shapes.
+        # We'll try to honor n_features_in_ if present (sklearn-compatible wrappers).
+        n = getattr(model, "n_features_in_", None)
+        if isinstance(n, (int, np.integer)) and n > 0:
+            # Take the first n from all_features to preserve original order
+            return list(all_features)[: int(n)]
+
+        # Final fallback: return the full list (not ideal, but prevents crashes).
+        return list(all_features)
+
+    def build_feature_value(col: str, df: pd.DataFrame, date: pd.Timestamp):
+        """Return a safe value for a feature column on the next timestamp."""
+        if col in df.columns:
+            return df[col].iloc[-1]
+        # Calendar/exogenous generators
+        if col == "exog_week":
+            return date.isocalendar().week
+        if col == "exog_month":
+            return date.month
+        if col == "exog_quarter":
+            return (date.month - 1) // 3 + 1
+        if col == "exog_year":
+            return date.year
+        if col == "exog_dow":
+            return date.dayofweek
+        if col == "exog_is_weekend":
+            return 1 if date.dayofweek >= 5 else 0
+        if col == "is_holiday":
+            # If you have a holiday calendar, call it here; default to 0
+            return 0
+        # Fallback: NaN (your forecast code zero-fills NaNs per-column before predict)
+        return np.nan
 
     try:
         os.makedirs(MODEL_DIR, exist_ok=True)
         logging.info(f"Ensured MODEL_DIR exists: {MODEL_DIR}")
 
+        # -------------------------------
         # Load and preprocess data
+        # -------------------------------
         logging.info(f"Loading CSV: {CSV_PATH}")
         df = auto_format_csv(CSV_PATH, freq=FREQ).sort_index()
         if df.empty:
@@ -382,115 +424,318 @@ def main():
             raise ValueError("Loaded DataFrame is empty")
         logging.debug(f"Loaded DataFrame: shape={df.shape}, columns={df.columns.tolist()}")
 
-        # Check for NaNs
+        # Impute NaNs (numeric mean)
         if df.isna().any().any():
-            logging.warning("NaNs detected in loaded DataFrame, applying imputation")
-            imputer = SimpleImputer(strategy='mean')
+            logging.warning("NaNs detected in DataFrame, applying mean imputation")
+            imputer = SimpleImputer(strategy="mean")
             df = pd.DataFrame(imputer.fit_transform(df), columns=df.columns, index=df.index)
 
-        # Drop unwanted features globally
-        def drop_unwanted_features(df: pd.DataFrame) -> pd.DataFrame:
-            return df.drop(columns=["exog_dow", "exog_is_weekend"], errors="ignore")
-
-        df = drop_unwanted_features(df)
+        # Drop unwanted features (we may re-create calendar features dynamically)
+        df = df.drop(columns=["exog_dow", "exog_is_weekend"], errors="ignore")
 
         # -------------------------------
-        # Initialize containers
+        # Feature engineering (training view)
         # -------------------------------
-        final_metrics = {}
-        oof_predictions = {}
-        trained_models = {}  # All models per target
-        oof_preds_all = {}   # OOF predictions per target
-        features_by_target = {}
+        # FIXED: Use proper train/test split for feature engineering
+        train_size = int(len(df) * 0.8)  # Use 80% for training
+        train_df = df.iloc[:train_size]
+        test_df = df.iloc[train_size:]
+        
+        logging.info(f"Train/test split: train={len(train_df)}, test={len(test_df)}")
 
-        # Build unified feature matrix
-        try:
-            X_full, _, y_full_all, _, feature_names = create_features_combined(
-                df, df.iloc[[-1]],
-                targets=TARGET_COLUMNS,
-            )
-            logging.debug(f"Unified feature matrix: shape={X_full.shape}, columns={X_full.columns.tolist()}")
-        except Exception as e:
-            logging.error(f"Failed to create unified feature matrix: {e}")
-            raise
+        X_train, X_test, y_train, y_test, feature_names = create_features_combined(
+            train_df, test_df, targets=TARGET_COLUMNS, max_lag=5, iterative=False
+        )
+        logging.debug(f"Feature matrices: X_train={X_train.shape}, X_test={X_test.shape}")
+        logging.debug(f"All features: {feature_names}")
 
         # -------------------------------
-        # Train models for each target
+        # Train or load models per target
         # -------------------------------
+        model_store = {}
+        features_store = {}         # per-target feature list for the *best* model
+        meta_base_features = {}     # per-target per-base-model feature lists (for meta)
+
+        # Prepare training data for _train_for_target
+        full_train_data = pd.concat([X_train, y_train], axis=1)
+        
+        # Store metrics for each target
+        all_metrics = {}
+
         for target in TARGET_COLUMNS:
-            if target not in df.columns:
-                logging.warning(f"Target '{target}' not found in DataFrame; skipping")
-                continue
-
-            logging.info(f"=== Starting training for target: {target} ===")
             try:
-                combined_df = pd.concat([X_full, y_full_all], axis=1)
+                logging.info(f"Training models for target: {target}")
+                
+                best_name, best_model, best_oof, oof_by_model, model_objs, meta_model, best_metrics, aligned_preds = _train_for_target(
+                    full_train_data, target
+                )
+                
+                # Store metrics for this target
+                all_metrics[target] = {
+                    'best_model': best_name,
+                    'metrics': best_metrics,
+                    'all_models': oof_by_model
+                }
 
-                # Train the target
-                (
-                    best_name,
-                    best_model,
-                    best_oof,
-                    oof_by_model,
-                    model_objs,
-                    meta_model,
-                    best_metrics,
-                    aligned_preds
-                ) = _train_for_target(combined_df, target)
+                # FIXED: Store features correctly for each model type
+                if meta_model is not None:
+                    # Meta-ensemble path
+                    base_feats_map = {}
+                    
+                    for base_name, base_model in model_objs.items():
+                        if base_model is None:
+                            logging.warning(f"[{target}] Base model '{base_name}' is None")
+                            base_feats_map[base_name] = feature_names  # Use all features as fallback
+                            continue
+                            
+                        # FIXED: Handle different model types properly
+                        if base_name.upper() in ["ARIMA", "SARIMAX"]:
+                            # For ARIMA/SARIMAX, use only exogenous features
+                            exog_features = [f for f in feature_names 
+                                           if f.startswith("exog_") or "holiday" in f.lower()]
+                            base_feats_map[base_name] = exog_features
+                            logging.debug(f"[{target}] {base_name} using {len(exog_features)} exog features")
+                        else:
+                            # For other models, infer from the model
+                            base_features = infer_model_features(base_model, feature_names)
+                            base_feats_map[base_name] = base_features
+                            logging.debug(f"[{target}] {base_name} using {len(base_features)} features")
 
-                # Store metrics and OOF predictions
-                final_metrics[target] = best_metrics
-                oof_predictions[target] = (df[target].loc[best_oof.index], best_oof)
-                features_by_target[target] = feature_names
-                trained_models[target] = model_objs
-                oof_preds_all[target] = oof_by_model
+                    model_store[target] = {
+                        "meta_model": meta_model,
+                        "base_models": model_objs,
+                        "base_features": base_feats_map,
+                    }
+                    meta_base_features[target] = base_feats_map
 
+                    # Meta-model features (for stacking input)
+                    meta_features = infer_model_features(meta_model, feature_names)
+                    features_store[target] = meta_features
+                    
+                    logging.info(f"[{target}] Meta-ensemble stored with {len(model_objs)} base models")
+                    
+                else:
+                    # Single/best model path
+                    if best_model is None:
+                        logging.error(f"[{target}] Best model is None, skipping")
+                        continue
+                        
+                    model_store[target] = best_model
+                    
+                    # FIXED: Handle different single model types
+                    if best_name.upper() in ["ARIMA", "SARIMAX"]:
+                        exog_features = [f for f in feature_names 
+                                       if f.startswith("exog_") or "holiday" in f.lower()]
+                        features_store[target] = exog_features
+                    else:
+                        best_features = infer_model_features(best_model, feature_names)
+                        features_store[target] = best_features
+                    
+                    logging.info(f"[{target}] Single model '{best_name}' stored")
+
+                logging.info(f"[{target}] Using {len(features_store[target])} features for forecasting")
+                
             except Exception as e:
-                logging.error(f"Training failed for target '{target}': {e}", exc_info=True)
-                logging.warning(f"Skipping target '{target}' due to failure")
+                logging.error(f"Training failed for '{target}': {e}")
+                # FIXED: Add fallback model to prevent total failure
+                logging.warning(f"[{target}] Creating fallback mean model")
+                
+                class MeanModel:
+                    def __init__(self, mean_value):
+                        self.mean_value = mean_value
+                        self.n_features_in_ = len(feature_names)
+                    
+                    def predict(self, X):
+                        return np.full(len(X), self.mean_value)
+                
+                fallback_model = MeanModel(train_df[target].mean())
+                model_store[target] = fallback_model
+                features_store[target] = feature_names[:5]  # Use first 5 features
                 continue
 
-        # -------------------------------
-        # Build best_models dict (Meta-Ensemble aware)
-        # -------------------------------
-        try:
-            best_models = build_best_models(trained_models, oof_preds_all)
-        except Exception as e:
-            logging.error(f"Failed to build best_models: {e}")
-            best_models = {}
+        # Check if we have any valid models
+        if not model_store:
+            raise ValueError("No models were successfully trained")
+
+        logging.info(f"Successfully trained models for targets: {list(model_store.keys())}")
 
         # -------------------------------
-        # Generate multi-target forecasts
+        # FIXED: Use the consistent feature update function for forecasting
+        # -------------------------------
+        next_date = df.index[-1] + pd.Timedelta(weeks=1)
+        X_next = pd.DataFrame(index=[next_date])
+
+        # Use the fixed consistent feature generation
+        X_next = update_features_consistent(df, X_next, TARGET_COLUMNS, max_lag=5)
+
+        FORECAST_WEEKS = 4  # or load from config
+
+        # -------------------------------
+        # Forecast with improved error handling
         # -------------------------------
         try:
-            forecast_df = forecast_with_saved_models(df)  # df is your base_df
-            metrics_dict = {}  # metrics from previous OOF / evaluation can be kept separately
-
-            logging.info(f"Forecast completed: \n{forecast_df.tail()}")
+            logging.info("Starting multi-target forecasting...")
+            
+            forecast_df = forecast_with_saved_models(
+                base_df=df,
+                model_store=model_store,
+                features_store=features_store,
+                X_next=X_next,
+                FORECAST_WEEKS=FORECAST_WEEKS,
+                TARGET_COLUMNS=TARGET_COLUMNS,
+                max_lag=5,
+                LOOKBACK=LOOKBACK
+            )
+            
+            if forecast_df.empty:
+                logging.error("Forecast returned empty DataFrame")
+            else:
+                logging.info(f"Forecast completed: \n{forecast_df}")
+                
+                # Save forecast to CSV
+                forecast_path = os.path.join(MODEL_DIR, "forecast_results.csv")
+                forecast_df.to_csv(forecast_path)
+                logging.info(f"Forecast saved to: {forecast_path}")
+                
         except Exception as e:
             logging.error(f"Multi-target forecast failed: {e}")
-            forecast_df = pd.DataFrame()
-            metrics_dict = {}
+            logging.error(f"Error details: {str(e)}")
+            
+            # Create dummy forecast as fallback
+            logging.warning("Creating fallback forecast with mean values")
+            dates = pd.date_range(start=next_date, periods=FORECAST_WEEKS, freq='W')
+            fallback_data = {}
+            for target in TARGET_COLUMNS:
+                if target in df.columns:
+                    fallback_data[target] = [df[target].mean()] * FORECAST_WEEKS
+                else:
+                    fallback_data[target] = [0.0] * FORECAST_WEEKS
+            
+            forecast_df = pd.DataFrame(fallback_data, index=dates)
 
         # -------------------------------
-        # Log final metrics
+        # Log final metrics and error metrics
         # -------------------------------
         try:
-            logging.info("\n=== Final Validation Metrics ===")
-            metrics_df = pd.DataFrame(final_metrics).T
-            logging.info(f"{metrics_df}")
-
-            if metrics_dict:
-                logging.info("\n=== Additional Error Metrics from OOF ===")
-                logging.info(f"{pd.DataFrame(metrics_dict).T}")
+            logging.info("\n" + "="*80)
+            logging.info("FINAL TRAINING METRICS AND ERROR ANALYSIS")
+            logging.info("="*80)
+            
+            if model_store:
+                logging.info(f"Trained models: {list(model_store.keys())}")
+                for target, model_obj in model_store.items():
+                    if isinstance(model_obj, dict) and "base_models" in model_obj:
+                        logging.info(f"  {target}: Meta-ensemble with {len(model_obj['base_models'])} base models")
+                    else:
+                        logging.info(f"  {target}: Single model ({type(model_obj).__name__})")
+            
+            # Display detailed error metrics for each target
+            if all_metrics:
+                logging.info("\n" + "-"*60)
+                logging.info("DETAILED ERROR METRICS BY TARGET")
+                logging.info("-"*60)
+                
+                for target, target_data in all_metrics.items():
+                    best_model = target_data['best_model']
+                    metrics = target_data['metrics']
+                    all_models = target_data['all_models']
+                    
+                    logging.info(f"\n📊 {target.upper()} - Best Model: {best_model}")
+                    logging.info("-" * 40)
+                    
+                    # Display best model metrics
+                    if metrics:
+                        logging.info("🎯 Best Model Performance:")
+                        for metric_name, value in metrics.items():
+                            if isinstance(value, (int, float)):
+                                if metric_name.lower() in ['r2', 'corr']:
+                                    logging.info(f"   {metric_name.upper()}: {value:.4f}")
+                                elif metric_name.lower() in ['mape']:
+                                    logging.info(f"   {metric_name.upper()}: {value:.2f}%")
+                                else:
+                                    logging.info(f"   {metric_name.upper()}: {value:.4f}")
+                    
+                    # Display all model comparison
+                    if all_models:
+                        logging.info("\n📈 All Models Comparison:")
+                        model_performance = []
+                        for model_name, model_data in all_models.items():
+                            # Handle both 2-tuple and 3-tuple formats
+                            if len(model_data) == 2:
+                                y_true, y_pred = model_data
+                            elif len(model_data) == 3:
+                                y_true, y_pred, _ = model_data
+                            else:
+                                logging.warning(f"   {model_name}: Unexpected data format, skipping")
+                                continue
+                            if y_true is not None and y_pred is not None:
+                                try:
+                                    from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+                                    import numpy as np
+                                    
+                                    # Calculate metrics
+                                    mae = mean_absolute_error(y_true, y_pred)
+                                    rmse = np.sqrt(mean_squared_error(y_true, y_pred))
+                                    r2 = r2_score(y_true, y_pred)
+                                    
+                                    # Calculate MAPE (avoid division by zero)
+                                    mape = np.mean(np.abs((y_true - y_pred) / np.where(y_true != 0, y_true, 1))) * 100
+                                    
+                                    model_performance.append({
+                                        'model': model_name,
+                                        'mae': mae,
+                                        'rmse': rmse,
+                                        'r2': r2,
+                                        'mape': mape
+                                    })
+                                except Exception as e:
+                                    logging.warning(f"   {model_name}: Could not calculate metrics - {e}")
+                        
+                        # Sort by R² score (descending)
+                        model_performance.sort(key=lambda x: x['r2'], reverse=True)
+                        
+                        for i, perf in enumerate(model_performance):
+                            rank = "🥇" if i == 0 else "🥈" if i == 1 else "🥉" if i == 2 else f"{i+1}."
+                            logging.info(f"   {rank} {perf['model']:<15} | R²: {perf['r2']:6.4f} | MAE: {perf['mae']:7.2f} | RMSE: {perf['rmse']:7.2f} | MAPE: {perf['mape']:6.2f}%")
+            
+            # Display forecast summary
+            if forecast_df is not None and not forecast_df.empty:
+                logging.info("\n" + "-"*60)
+                logging.info("FORECAST SUMMARY")
+                logging.info("-"*60)
+                logging.info(f"Forecast period: {forecast_df.index.min().strftime('%Y-%m-%d')} to {forecast_df.index.max().strftime('%Y-%m-%d')}")
+                logging.info(f"Forecast weeks: {len(forecast_df)}")
+                logging.info(f"Targets forecasted: {len(forecast_df.columns)}")
+                
+                logging.info("\n📈 Forecast Statistics:")
+                for col in forecast_df.columns:
+                    mean_val = forecast_df[col].mean()
+                    std_val = forecast_df[col].std()
+                    min_val = forecast_df[col].min()
+                    max_val = forecast_df[col].max()
+                    logging.info(f"   {col:<15} | Mean: {mean_val:8.2f} | Std: {std_val:7.2f} | Range: [{min_val:7.2f}, {max_val:7.2f}]")
+            else:
+                logging.warning("No forecast results available")
+                
+            logging.info("\n" + "="*80)
+            logging.info("END OF METRICS REPORT")
+            logging.info("="*80)
+                
         except Exception as e:
-            logging.error(f"Failed to log metrics: {e}")
+            logging.error(f"Failed to log final metrics: {e}")
+            import traceback
+            logging.error(f"Traceback: {traceback.format_exc()}")
 
     except Exception as e:
         logging.error(f"Main pipeline failed: {e}")
+        import traceback
+        logging.error(f"Traceback: {traceback.format_exc()}")
         raise
 
 
 if __name__ == "__main__":
     main()
+
+
+
 

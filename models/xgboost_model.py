@@ -91,13 +91,13 @@ def run_xgboost(train_X: pd.DataFrame, test_X: pd.DataFrame,
 
     # ----------------- MODEL TRAINING -----------------
     params = {
-        "n_estimators": [10, 50],
-        "max_depth": [2, 3, 4],
-        "learning_rate": [0.3, 0.5],
-        "subsample": [0.5, 0.7],
-        "colsample_bytree": [0.5, 0.7],
-        "reg_lambda": [1.0, 2.0],
-    }
+    "n_estimators": [100, 200],        # smaller, faster
+    "max_depth": [3, 5],              # shallow trees run fast
+    "learning_rate": [0.05, 0.1],     # practical sweet spot
+    "subsample": [0.8, 1.0],          # stable values
+    "colsample_bytree": [0.7, 1.0],   # modest range
+    "reg_lambda": [1, 5],             # regularization only where it matters
+}
 
     best_model = None
     try:
