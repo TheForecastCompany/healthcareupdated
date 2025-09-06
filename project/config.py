@@ -12,22 +12,22 @@ logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %
 
 # ----------------------------- CONFIG -----------------------------
 SEED: int = 42
-FREQ: str = os.getenv("FREQ", "W-SUN")  # Weekly frequency, Sunday-aligned
+FREQ: str = os.getenv("FREQ", "D")  # Daily frequency for Scott Admission Data
 METRIC: str = os.getenv("METRIC", "mape")
-DATE_COLUMN: str = os.getenv("DATE_COLUMN", "week_start")
+DATE_COLUMN: str = os.getenv("DATE_COLUMN", "Date")
 
-# All targets we will forecast
+# All targets we will forecast - Scott Admission Data columns
 TARGET_COLUMNS: list[str] = [
     c.strip() for c in os.getenv(
         "TARGET_COLUMNS",
-        "arrivals,admitted,boarded,boarding_hours,lwbs"
-    ).split(",")
+        "Total LBBS,Total Encounters,Total Admissions,Total Discharges,Total ED Boarders"
+    ).split(",") if c.strip()  # Filter out empty strings
 ]
 
 # Remove EXOG_COLUMNS entirely, only use targets for features
 EXOG_COLUMNS: list[str] = []
 
-CSV_PATH: str = os.getenv("CSV_PATH", "abington_ed_synthetic_weekly_2019_present.csv")
+CSV_PATH: str = os.getenv("CSV_PATH", "Scott Admission Data.csv")
 N_SPLITS: int = int(os.getenv("N_SPLITS", 5))
 LSTM_EPOCHS: int = int(os.getenv("LSTM_EPOCHS", 25))
 LSTM_BATCH: int = int(os.getenv("LSTM_BATCH", 16))
@@ -37,8 +37,11 @@ FEATURE_COUNT: int = 112  # Expected number of features from log
 # Directory for saving per-target models
 MODEL_DIR: str = os.getenv("MODEL_DIR", "models/")
 
-# Number of weeks ahead to forecast
-FORECAST_WEEKS: int = 4
+# Number of days ahead to forecast (equivalent to ~4 weeks for daily data)
+FORECAST_WEEKS: int = 28
+
+# Force meta-ensemble models as final output (disable single model selection)
+FORCE_META_ENSEMBLE: bool = True
 
 # ----------------------------- VALIDATION -----------------------------
 def validate_config():
@@ -51,13 +54,15 @@ def validate_config():
         df = pd.read_csv(CSV_PATH, nrows=1)
         df.columns = [c.lower().strip() for c in df.columns]
         
-        # Check date column
-        if DATE_COLUMN not in df.columns:
+        # Check date column (case-insensitive)
+        date_col_lower = DATE_COLUMN.lower().strip()
+        if date_col_lower not in df.columns:
             logging.error(f"DATE_COLUMN '{DATE_COLUMN}' not found in CSV columns: {df.columns.tolist()}")
             raise ValueError(f"DATE_COLUMN '{DATE_COLUMN}' not found in CSV")
 
-        # Check target columns
-        missing_targets = [t for t in TARGET_COLUMNS if t not in df.columns]
+        # Check target columns (case-insensitive)
+        target_cols_lower = [t.lower().strip() for t in TARGET_COLUMNS]
+        missing_targets = [t for t, t_lower in zip(TARGET_COLUMNS, target_cols_lower) if t_lower not in df.columns]
         if missing_targets:
             logging.error(f"TARGET_COLUMNS missing in CSV: {missing_targets}")
             raise ValueError(f"TARGET_COLUMNS missing in CSV: {missing_targets}")

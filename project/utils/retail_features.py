@@ -55,141 +55,8 @@ def add_retail_calendar_features(df: pd.DataFrame, freq: str = "W-SUN") -> pd.Da
         ]
     else:
         out['is_holiday'] = df.index.isin(holidays).astype(int)
-    
-    # Major retail holidays
-    out['exog_is_black_friday_week'] = _is_black_friday_week(df.index)
-    out['exog_is_christmas_week'] = _is_christmas_week(df.index)
-    out['exog_is_new_year_week'] = _is_new_year_week(df.index)
-    out['exog_is_valentine_week'] = _is_valentine_week(df.index)
-    out['exog_is_mother_day_week'] = _is_mother_day_week(df.index)
-    out['exog_is_father_day_week'] = _is_father_day_week(df.index)
-    out['exog_is_halloween_week'] = _is_halloween_week(df.index)
-    out['exog_is_super_bowl_week'] = _is_super_bowl_week(df.index)
-    
-    # Back-to-school season (August-September)
-    out['exog_is_back_to_school'] = ((df.index.month == 8) | (df.index.month == 9)).astype(int)
-    
-    # Summer season (June-August)
-    out['exog_is_summer'] = ((df.index.month >= 6) & (df.index.month <= 8)).astype(int)
-    
-    # Winter holiday season (November-December)
-    out['exog_is_holiday_season'] = ((df.index.month == 11) | (df.index.month == 12)).astype(int)
-    
+
     return out
-
-
-def _is_black_friday_week(dates):
-    """Check if dates fall in Black Friday week (4th Thursday of November)."""
-    result = []
-    for date in dates:
-        if date.month == 11:
-            # Find 4th Thursday of November
-            first_thursday = pd.Timestamp(year=date.year, month=11, day=1)
-            while first_thursday.weekday() != 3:  # Thursday
-                first_thursday += pd.Timedelta(days=1)
-            fourth_thursday = first_thursday + pd.Timedelta(weeks=3)
-            black_friday = fourth_thursday + pd.Timedelta(days=1)
-            # Check if date is within Black Friday week
-            week_start = black_friday - pd.Timedelta(days=black_friday.weekday())
-            week_end = week_start + pd.Timedelta(days=6)
-            result.append(int(week_start <= date <= week_end))
-        else:
-            result.append(0)
-    return result
-
-
-def _is_christmas_week(dates):
-    """Check if dates fall in Christmas week."""
-    result = []
-    for date in dates:
-        christmas = pd.Timestamp(year=date.year, month=12, day=25)
-        week_start = christmas - pd.Timedelta(days=christmas.weekday())
-        week_end = week_start + pd.Timedelta(days=6)
-        result.append(int(week_start <= date <= week_end))
-    return result
-
-
-def _is_new_year_week(dates):
-    """Check if dates fall in New Year week."""
-    result = []
-    for date in dates:
-        new_year = pd.Timestamp(year=date.year, month=1, day=1)
-        week_start = new_year - pd.Timedelta(days=new_year.weekday())
-        week_end = week_start + pd.Timedelta(days=6)
-        result.append(int(week_start <= date <= week_end))
-    return result
-
-
-def _is_valentine_week(dates):
-    """Check if dates fall in Valentine's Day week."""
-    result = []
-    for date in dates:
-        valentine = pd.Timestamp(year=date.year, month=2, day=14)
-        week_start = valentine - pd.Timedelta(days=valentine.weekday())
-        week_end = week_start + pd.Timedelta(days=6)
-        result.append(int(week_start <= date <= week_end))
-    return result
-
-
-def _is_mother_day_week(dates):
-    """Check if dates fall in Mother's Day week (2nd Sunday of May)."""
-    result = []
-    for date in dates:
-        if date.month == 5:
-            first_sunday = pd.Timestamp(year=date.year, month=5, day=1)
-            while first_sunday.weekday() != 6:  # Sunday
-                first_sunday += pd.Timedelta(days=1)
-            second_sunday = first_sunday + pd.Timedelta(weeks=1)
-            week_start = second_sunday - pd.Timedelta(days=second_sunday.weekday())
-            week_end = week_start + pd.Timedelta(days=6)
-            result.append(int(week_start <= date <= week_end))
-        else:
-            result.append(0)
-    return result
-
-
-def _is_father_day_week(dates):
-    """Check if dates fall in Father's Day week (3rd Sunday of June)."""
-    result = []
-    for date in dates:
-        if date.month == 6:
-            first_sunday = pd.Timestamp(year=date.year, month=6, day=1)
-            while first_sunday.weekday() != 6:  # Sunday
-                first_sunday += pd.Timedelta(days=1)
-            third_sunday = first_sunday + pd.Timedelta(weeks=2)
-            week_start = third_sunday - pd.Timedelta(days=third_sunday.weekday())
-            week_end = week_start + pd.Timedelta(days=6)
-            result.append(int(week_start <= date <= week_end))
-        else:
-            result.append(0)
-    return result
-
-
-def _is_halloween_week(dates):
-    """Check if dates fall in Halloween week."""
-    result = []
-    for date in dates:
-        halloween = pd.Timestamp(year=date.year, month=10, day=31)
-        week_start = halloween - pd.Timedelta(days=halloween.weekday())
-        week_end = week_start + pd.Timedelta(days=6)
-        result.append(int(week_start <= date <= week_end))
-    return result
-
-
-def _is_super_bowl_week(dates):
-    """Check if dates fall in Super Bowl week (1st Sunday of February)."""
-    result = []
-    for date in dates:
-        if date.month == 2:
-            first_sunday = pd.Timestamp(year=date.year, month=2, day=1)
-            while first_sunday.weekday() != 6:  # Sunday
-                first_sunday += pd.Timedelta(days=1)
-            week_start = first_sunday - pd.Timedelta(days=first_sunday.weekday())
-            week_end = week_start + pd.Timedelta(days=6)
-            result.append(int(week_start <= date <= week_end))
-        else:
-            result.append(0)
-    return result
 
 
 def add_retail_lag_features(df: pd.DataFrame, targets: List[str], max_lag: int = 8) -> pd.DataFrame:
@@ -250,8 +117,11 @@ def add_retail_lag_features(df: pd.DataFrame, targets: List[str], max_lag: int =
     if feats_dict:
         feats = pd.DataFrame(feats_dict, index=df.index)
         
-        # Impute any remaining NaNs
+        # Impute any remaining NaNs and handle infinity values
         if not feats.empty:
+            # Replace infinity values with NaN first
+            feats = feats.replace([np.inf, -np.inf], np.nan)
+            
             feats = pd.DataFrame(
                 SimpleImputer(strategy='mean').fit_transform(feats),
                 columns=feats.columns,
@@ -293,8 +163,11 @@ def add_retail_interaction_features(df: pd.DataFrame, targets: List[str]) -> pd.
     if feats_dict:
         feats = pd.DataFrame(feats_dict, index=df.index)
         
-        # Impute any remaining NaNs
+        # Impute any remaining NaNs and handle infinity values
         if not feats.empty:
+            # Replace infinity values with NaN first
+            feats = feats.replace([np.inf, -np.inf], np.nan)
+            
             feats = pd.DataFrame(
                 SimpleImputer(strategy='mean').fit_transform(feats),
                 columns=feats.columns,

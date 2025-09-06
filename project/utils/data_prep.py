@@ -93,7 +93,10 @@ def _build_target_lag_roll(df: pd.DataFrame, targets: List[str], max_lag: int = 
         feats[f'exog_{t}_diff1'] = s_shifted.diff(1)
         feats[f'exog_{t}_pct1'] = s_shifted.pct_change(1)
 
-    # Impute any remaining NaNs with mean of the column (safe for iterative prediction)
+    # Impute any remaining NaNs and handle infinity values (safe for iterative prediction)
+    # Replace infinity values with NaN first
+    feats = feats.replace([np.inf, -np.inf], np.nan)
+    
     feats = pd.DataFrame(
         SimpleImputer(strategy='mean').fit_transform(feats),
         columns=feats.columns,

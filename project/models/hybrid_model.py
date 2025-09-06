@@ -352,6 +352,12 @@ def run_hybrid_model(
         # --- Metrics computation ---
         y_true_clean = safe_series(test_df[target], hybrid_preds.index, fill=0.0)
         y_arr, p_arr = np.nan_to_num(y_true_clean.values, nan=0.0,posinf=0.0,neginf=0.0), np.nan_to_num(hybrid_preds.values, nan=0.0,posinf=0.0,neginf=0.0)
+        
+        # Ensure both arrays have the same length
+        min_len = min(len(y_arr), len(p_arr))
+        y_arr = y_arr[:min_len]
+        p_arr = p_arr[:min_len]
+        
         metrics = evaluate_model(y_arr, p_arr) or {}
         try:
             metrics.update({
@@ -359,7 +365,7 @@ def run_hybrid_model(
                 "rmse": float(np.sqrt(np.mean((y_arr-p_arr)**2))),
                 "corr": float(np.corrcoef(y_arr,p_arr)[0,1]) if np.std(y_arr)>1e-8 and np.std(p_arr)>1e-8 else 0.0,
                 "r2": float(1.0 - np.sum((y_arr-p_arr)**2)/np.sum((y_arr-np.mean(y_arr))**2)) if np.sum((y_arr-np.mean(y_arr))**2)>1e-12 else 0.0,
-                "mape": float(np.mean(np.abs((y_arr-p_arr)/y_arr[y_arr!=0]))*100) if np.any(y_arr!=0) else 0.0
+                "mape": float(np.mean(np.abs((y_arr[y_arr!=0]-p_arr[y_arr!=0])/y_arr[y_arr!=0]))*100) if np.any(y_arr!=0) else 0.0
             })
         except Exception as e:
             logging.error(f"[{target}] Metrics computation failed: {e}", exc_info=True)

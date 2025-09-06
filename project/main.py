@@ -8,14 +8,14 @@ from tensorflow.keras.models import Model as KerasModel
 
 from .config import (
     CSV_PATH, FREQ, TARGET_COLUMNS, METRIC, N_SPLITS,
-    MODEL_DIR, FORECAST_WEEKS, LOOKBACK
+    MODEL_DIR, FORECAST_WEEKS, LOOKBACK, FORCE_META_ENSEMBLE
 )
 from .utils.data_prep import auto_format_csv, create_features_combined
 from .utils.retail_features import create_retail_features_combined
 from .core.cross_validation import time_series_cv_predict
 from .core.meta_ensemble import run_meta_ensemble, select_best
 from .utils.save_load import save_model, load_model
-from .core.forecast import forecast_with_saved_models, update_features_consistent
+from .core.forecast import forecast_with_saved_models, forecast_with_confidence_intervals, update_features_consistent
 from .core.build_models import build_best_models
 
 # Model backends
@@ -82,6 +82,8 @@ def _train_for_target(
     from sklearn.impute import SimpleImputer
 
     logging.info(f"\n=== START TRAINING TARGET: {target} ===")
+    if FORCE_META_ENSEMBLE:
+        logging.info(f"[{target}] 🔧 FORCE_META_ENSEMBLE=True - Meta-Ensemble will be selected as final model")
     if target not in df_numeric.columns:
         raise ValueError(f"Target '{target}' not found in DataFrame columns")
 
@@ -200,7 +202,17 @@ def _train_for_target(
                 "aligned_preds": aligned_preds
             }
 
-        best_name, best_result = select_best(standardized_results, target)
+        # Force meta-ensemble selection if configured and available
+        if FORCE_META_ENSEMBLE and "Meta-Ensemble" in standardized_results:
+            logging.info(f"[{target}] Forcing Meta-Ensemble selection (FORCE_META_ENSEMBLE=True)")
+            best_name = "Meta-Ensemble"
+            best_result = standardized_results["Meta-Ensemble"]
+        elif FORCE_META_ENSEMBLE and "Meta-Ensemble" not in standardized_results:
+            logging.error(f"[{target}] FORCE_META_ENSEMBLE=True but Meta-Ensemble not available!")
+            raise RuntimeError(f"Meta-Ensemble required but not available for target '{target}'")
+        else:
+            logging.info(f"[{target}] Using standard model selection (FORCE_META_ENSEMBLE=False)")
+            best_name, best_result = select_best(standardized_results, target)
         best_metrics = best_result.get("metrics", {})
         best_oof_series = best_result.get("oof_pred", None)
         best_model_obj = best_result.get("model_obj", None)
@@ -219,15 +231,18 @@ def _train_for_target(
             keras_path = os.path.join(MODEL_DIR, f"{target}_best_model_keras")
             best_model_obj.save(keras_path, save_format='h5')
             logging.info(f"[{target}] Keras model saved to {keras_path}.h5")
-        #else:
-            #save_model(target, best_name, best_model_obj, feature_names)
-            #logging.info(f"[{target}] Non-Keras model saved to "
-                         #f"{os.path.join(MODEL_DIR, f'{target}_best_model.pkl')}")
+        else:
+            # Save non-Keras models using the save_model function
+            save_model(target, best_name, best_model_obj, feature_names)
+            logging.info(f"[{target}] Non-Keras model saved to "
+                         f"{os.path.join(MODEL_DIR, f'{target}_best_model.pkl')}")
     except Exception as e:
         logging.error(f"[{target}] Failed to save best model '{best_name}': {e}", exc_info=True)
         raise RuntimeError(f"Failed to save best model for target '{target}'") from e
 
     logging.info(f"[{target}] Training complete. Best model: {best_name}")
+    if FORCE_META_ENSEMBLE and best_name == "Meta-Ensemble":
+        logging.info(f"[{target}] ✅ Meta-Ensemble selected as final model (FORCE_META_ENSEMBLE=True)")
     logging.info(f"[{target}] Metrics: {best_metrics}")
 
     # -----------------------------
@@ -342,8 +357,8 @@ def _direct_multi_horizon_forecast_tree(
 
         # Build future index
         start = (
-            df.index.max() + pd.Timedelta(weeks=1)
-            if FREQ.upper().startswith("W")
+            df.index.max() + pd.Timedelta(days=1)
+            if FREQ.upper().startswith("D")
             else pd.date_range(df.index.max(), periods=2, freq=FREQ)[1]
         )
         future_idx = pd.date_range(start=start, periods=n_steps, freq=FREQ)
@@ -357,7 +372,7 @@ def _direct_multi_horizon_forecast_tree(
         logging.error(f"Multi-horizon forecast failed for {target}: {e}")
         mean_value = float(df[target].mean()) if np.isfinite(df[target].mean()) else 0.0
         future_idx = pd.date_range(
-            start=df.index.max() + pd.Timedelta(weeks=1),
+            start=df.index.max() + pd.Timedelta(days=1),
             periods=n_steps,
             freq=FREQ
         )
@@ -441,15 +456,68 @@ def main():
         # Load and preprocess data
         # -------------------------------
         logging.info(f"Loading CSV: {CSV_PATH}")
-        df = auto_format_csv(CSV_PATH, freq=FREQ).sort_index()
+        
+        # Load Scott Admission Data with proper handling of comma-separated numbers
+        df = pd.read_csv(CSV_PATH)
+        
+        # Clean column names
+        df.columns = [c.strip() for c in df.columns]
+        
+        # Filter out summary rows (rows with "Totals" in Month column or Date column)
+        df = df[(df['Month'] != 'Totals') & (df['Date'] != 'Totals')].copy()
+        
+        # Convert Date column to datetime and filter out invalid dates
+        df['Date'] = pd.to_datetime(df['Date'], errors='coerce')
+        
+        # Remove rows with invalid dates (NaT - Not a Time)
+        initial_rows = len(df)
+        df = df.dropna(subset=['Date']).copy()
+        removed_rows = initial_rows - len(df)
+        
+        if removed_rows > 0:
+            logging.warning(f"Removed {removed_rows} rows with invalid dates")
+        logging.info(f"After date validation: {len(df)} valid rows remaining")
+        
+        # Set Date as index
+        df = df.set_index('Date')
+        
+        # Check for duplicate dates and remove them
+        if df.index.duplicated().any():
+            duplicate_count = df.index.duplicated().sum()
+            logging.warning(f"Found {duplicate_count} duplicate dates, keeping first occurrence")
+            df = df[~df.index.duplicated(keep='first')]
+        
+        # Sort by date to ensure proper time series order
+        df = df.sort_index()
+        
+        logging.info(f"Final dataset: {len(df)} rows from {df.index.min()} to {df.index.max()}")
+        
+        # Clean numeric columns by removing commas and converting to numeric
+        numeric_columns = ['Total Encounters', 'Total Discharges', 'Total Admissions', 
+                          'Total Inpatient Admissions', 'Total OBV', 'Total LBBS', 
+                          'Total Other Dispos', 'Med Boarding Minutes', 'Total ED Boarders']
+        
+        for col in numeric_columns:
+            if col in df.columns:
+                df[col] = df[col].astype(str).str.replace(',', '').str.replace('"', '')
+                df[col] = pd.to_numeric(df[col], errors='coerce')
+        
+        # Sort by date
+        df = df.sort_index()
+        
         if df.empty:
             logging.error("Loaded DataFrame is empty")
             raise ValueError("Loaded DataFrame is empty")
         logging.debug(f"Loaded DataFrame: shape={df.shape}, columns={df.columns.tolist()}")
 
-        # Impute NaNs (numeric mean)
-        if df.isna().any().any():
-            logging.warning("NaNs detected in DataFrame, applying mean imputation")
+        # Impute NaNs and handle infinity values
+        if df.isna().any().any() or np.isinf(df.select_dtypes(include=[np.number])).any().any():
+            logging.warning("NaNs or infinity values detected in DataFrame, applying cleaning and imputation")
+            
+            # Replace infinity values with NaN first
+            df = df.replace([np.inf, -np.inf], np.nan)
+            
+            # Apply mean imputation
             imputer = SimpleImputer(strategy="mean")
             df = pd.DataFrame(imputer.fit_transform(df), columns=df.columns, index=df.index)
 
@@ -592,21 +660,21 @@ def main():
         # -------------------------------
         # FIXED: Use the consistent feature update function for forecasting
         # -------------------------------
-        next_date = df.index[-1] + pd.Timedelta(weeks=1)
+        next_date = df.index[-1] + pd.Timedelta(days=1)  # Daily data
         X_next = pd.DataFrame(index=[next_date])
 
         # Use the fixed consistent feature generation
         X_next = update_features_consistent(df, X_next, TARGET_COLUMNS, max_lag=5)
 
-        FORECAST_WEEKS = 4  # or load from config
+        # Use FORECAST_WEEKS from config (now represents days for daily data)
 
         # -------------------------------
-        # Forecast with improved error handling
+        # Forecast with confidence intervals
         # -------------------------------
         try:
-            logging.info("Starting multi-target forecasting...")
+            logging.info("Starting multi-target forecasting with confidence intervals...")
             
-            forecast_df = forecast_with_saved_models(
+            forecast_df, lower_bound_df, upper_bound_df = forecast_with_confidence_intervals(
                 base_df=df,
                 model_store=model_store,
                 features_store=features_store,
@@ -614,34 +682,54 @@ def main():
                 FORECAST_WEEKS=FORECAST_WEEKS,
                 TARGET_COLUMNS=TARGET_COLUMNS,
                 max_lag=5,
-                LOOKBACK=LOOKBACK
+                LOOKBACK=LOOKBACK,
+                confidence_level=0.95
             )
             
             if forecast_df.empty:
                 logging.error("Forecast returned empty DataFrame")
             else:
                 logging.info(f"Forecast completed: \n{forecast_df}")
+                logging.info(f"Confidence intervals calculated for {len(forecast_df)} days")
                 
-                # Save forecast to CSV
+                # Save forecasts and confidence intervals to CSV
                 forecast_path = os.path.join(MODEL_DIR, "forecast_results.csv")
+                lower_bound_path = os.path.join(MODEL_DIR, "forecast_lower_bounds.csv")
+                upper_bound_path = os.path.join(MODEL_DIR, "forecast_upper_bounds.csv")
+                
                 forecast_df.to_csv(forecast_path)
+                lower_bound_df.to_csv(lower_bound_path)
+                upper_bound_df.to_csv(upper_bound_path)
+                
                 logging.info(f"Forecast saved to: {forecast_path}")
+                logging.info(f"Lower bounds saved to: {lower_bound_path}")
+                logging.info(f"Upper bounds saved to: {upper_bound_path}")
                 
         except Exception as e:
-            logging.error(f"Multi-target forecast failed: {e}")
+            logging.error(f"Multi-target forecast with confidence intervals failed: {e}")
             logging.error(f"Error details: {str(e)}")
             
             # Create dummy forecast as fallback
             logging.warning("Creating fallback forecast with mean values")
-            dates = pd.date_range(start=next_date, periods=FORECAST_WEEKS, freq='W')
+            dates = pd.date_range(start=next_date, periods=FORECAST_WEEKS, freq='D')  # Daily frequency
             fallback_data = {}
+            fallback_lower = {}
+            fallback_upper = {}
+            
             for target in TARGET_COLUMNS:
                 if target in df.columns:
-                    fallback_data[target] = [df[target].mean()] * FORECAST_WEEKS
+                    mean_val = df[target].mean()
+                    fallback_data[target] = [mean_val] * FORECAST_WEEKS
+                    fallback_lower[target] = [mean_val * 0.9] * FORECAST_WEEKS
+                    fallback_upper[target] = [mean_val * 1.1] * FORECAST_WEEKS
                 else:
                     fallback_data[target] = [0.0] * FORECAST_WEEKS
+                    fallback_lower[target] = [0.0] * FORECAST_WEEKS
+                    fallback_upper[target] = [0.0] * FORECAST_WEEKS
             
             forecast_df = pd.DataFrame(fallback_data, index=dates)
+            lower_bound_df = pd.DataFrame(fallback_lower, index=dates)
+            upper_bound_df = pd.DataFrame(fallback_upper, index=dates)
 
         # -------------------------------
         # Log final metrics and error metrics
@@ -728,22 +816,31 @@ def main():
                             rank = "🥇" if i == 0 else "🥈" if i == 1 else "🥉" if i == 2 else f"{i+1}."
                             logging.info(f"   {rank} {perf['model']:<15} | R²: {perf['r2']:6.4f} | MAE: {perf['mae']:7.2f} | RMSE: {perf['rmse']:7.2f} | MAPE: {perf['mape']:6.2f}%")
             
-            # Display forecast summary
+            # Display forecast summary with confidence intervals
             if forecast_df is not None and not forecast_df.empty:
                 logging.info("\n" + "-"*60)
-                logging.info("FORECAST SUMMARY")
+                logging.info("FORECAST SUMMARY WITH CONFIDENCE INTERVALS")
                 logging.info("-"*60)
                 logging.info(f"Forecast period: {forecast_df.index.min().strftime('%Y-%m-%d')} to {forecast_df.index.max().strftime('%Y-%m-%d')}")
-                logging.info(f"Forecast weeks: {len(forecast_df)}")
+                logging.info(f"Forecast days: {len(forecast_df)}")
                 logging.info(f"Targets forecasted: {len(forecast_df.columns)}")
+                logging.info(f"Confidence level: 95%")
                 
-                logging.info("\n📈 Forecast Statistics:")
+                logging.info("\n📈 Forecast Statistics with Confidence Intervals:")
                 for col in forecast_df.columns:
                     mean_val = forecast_df[col].mean()
                     std_val = forecast_df[col].std()
                     min_val = forecast_df[col].min()
                     max_val = forecast_df[col].max()
-                    logging.info(f"   {col:<15} | Mean: {mean_val:8.2f} | Std: {std_val:7.2f} | Range: [{min_val:7.2f}, {max_val:7.2f}]")
+                    
+                    # Get confidence interval info if available
+                    if 'lower_bound_df' in locals() and 'upper_bound_df' in locals():
+                        lower_mean = lower_bound_df[col].mean() if col in lower_bound_df.columns else mean_val * 0.9
+                        upper_mean = upper_bound_df[col].mean() if col in upper_bound_df.columns else mean_val * 1.1
+                        ci_width = upper_mean - lower_mean
+                        logging.info(f"   {col:<15} | Mean: {mean_val:8.2f} | Std: {std_val:7.2f} | Range: [{min_val:7.2f}, {max_val:7.2f}] | CI Width: {ci_width:7.2f}")
+                    else:
+                        logging.info(f"   {col:<15} | Mean: {mean_val:8.2f} | Std: {std_val:7.2f} | Range: [{min_val:7.2f}, {max_val:7.2f}]")
             else:
                 logging.warning("No forecast results available")
                 
