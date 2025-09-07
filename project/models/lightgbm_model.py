@@ -29,7 +29,7 @@ def run_lightgbm(
         # --- Check for missing features ---
         missing_features = [f for f in features if f not in train_df.columns or f not in test_df.columns]
         if missing_features:
-            logging.warning(f"Critical features missing for {target}: {missing_features}")
+            logging.warning(f"Critical features missing for {target}: {missing_features[:10]}{'...' if len(missing_features) > 10 else ''}")
 
         # --- Select available features ---
         available_features = [f for f in features if f in train_df.columns and f in test_df.columns]
@@ -45,6 +45,10 @@ def run_lightgbm(
             }
             logging.debug(f"[{target}] Fallback preds length={len(preds)}, sample={preds[:5]}")
             return None, preds, metadata
+        
+        # --- Additional validation ---
+        if len(available_features) < len(features) * 0.5:  # Less than 50% of features available
+            logging.warning(f"[{target}] Only {len(available_features)}/{len(features)} features available. This may affect model performance.")
 
         # --- Extract train/test ---
         X_train, y_train = train_df[available_features].copy(), train_df[target].copy()

@@ -98,6 +98,21 @@ class TCNModel:
         
     def _build_model(self, input_shape):
         """Build TCN model architecture."""
+        # Ensure input shape is valid
+        if len(input_shape) < 3:
+            raise ValueError(f"Invalid input shape for TCN: {input_shape}")
+        
+        # Check for undefined dimensions
+        if input_shape[1] is None or input_shape[2] is None:
+            logging.error(f"Undefined dimensions in TCN input: {input_shape}")
+            raise ValueError(f"Undefined dimensions in TCN input: {input_shape}")
+        
+        # Check for valid dimensions
+        if input_shape[1] <= 0 or input_shape[2] <= 0:
+            logging.error(f"Invalid dimensions in TCN input: {input_shape}")
+            raise ValueError(f"Invalid dimensions in TCN input: {input_shape}")
+        
+        logging.debug(f"TCN input shape validated: {input_shape}")
         inputs = Input(shape=(input_shape[1], input_shape[2]), name='inputs')
         
         # TCN blocks with increasing dilation rates
@@ -134,6 +149,12 @@ class TCNModel:
     
     def fit(self, X, y):
         """Fit the TCN model."""
+        # Convert to numpy arrays if needed
+        if hasattr(X, 'values'):
+            X = X.values
+        if hasattr(y, 'values'):
+            y = y.values
+        
         # Scale the data
         self.scaler_X = StandardScaler()
         self.scaler_y = StandardScaler()
@@ -146,7 +167,11 @@ class TCNModel:
         y_scaled = self.scaler_y.fit_transform(y.reshape(-1, 1))
         
         # Build and train model
-        self.model = self._build_model(X_scaled.shape)
+        try:
+            self.model = self._build_model(X_scaled.shape)
+        except Exception as e:
+            logging.error(f"Failed to build TCN model: {e}")
+            raise ValueError(f"Invalid input shape for TCN: {X_scaled.shape}")
         
         # Add early stopping
         early_stopping = tf.keras.callbacks.EarlyStopping(
@@ -171,6 +196,10 @@ class TCNModel:
         """Make predictions with the TCN model."""
         if self.model is None:
             raise ValueError("Model must be fitted before making predictions")
+        
+        # Convert to numpy array if needed
+        if hasattr(X, 'values'):
+            X = X.values
         
         # Scale the input
         X_reshaped = X.reshape(-1, X.shape[-1])

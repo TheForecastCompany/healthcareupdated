@@ -85,6 +85,10 @@ def run_lstm(
         return np.array(Xs), np.array(ys)
 
     Xs_train, ys_train = to_sequences(X_train_scaled, y_train_scaled)
+    
+    # Debug logging for sequence shapes
+    logging.debug(f"[{target}] Xs_train shape: {Xs_train.shape}, ys_train shape: {ys_train.shape}")
+    logging.debug(f"[{target}] Xs_train dtype: {Xs_train.dtype}, ys_train dtype: {ys_train.dtype}")
 
     # Add small noise if constant series
     if np.std(ys_train) < 1e-8:
@@ -101,13 +105,36 @@ def run_lstm(
         metadata["note"] = "empty_sequences"
         metadata["base_preds"]["lstm"] = pd.Series(np.full(len(test_df), mean_val), index=test_df.index)
         return None, np.full(len(test_df), mean_val), metadata
+    
+    # Additional validation for sequence shapes
+    if len(Xs_train.shape) != 3 or Xs_train.shape[1] <= 0 or Xs_train.shape[2] <= 0:
+        logging.error(f"Invalid sequence shape for {target}: {Xs_train.shape}. Using mean forecast.")
+        mean_val = float(y_train_raw.mean())
+        metadata["note"] = "invalid_sequence_shape"
+        metadata["base_preds"]["lstm"] = pd.Series(np.full(len(test_df), mean_val), index=test_df.index)
+        return None, np.full(len(test_df), mean_val), metadata
 
     # ----------------- BUILD AND TRAIN LSTM -----------------
     try:
+        # Validate input shape and ensure it's properly defined
+        if len(Xs_train.shape) < 3:
+            raise ValueError(f"Invalid input shape for LSTM: {Xs_train.shape}")
+        
+        # Ensure all dimensions are defined
+        if Xs_train.shape[1] is None or Xs_train.shape[2] is None:
+            logging.error(f"Undefined dimensions in LSTM input: {Xs_train.shape}")
+            raise ValueError(f"Undefined dimensions in LSTM input: {Xs_train.shape}")
+        
+        # Additional validation for valid dimensions
+        if Xs_train.shape[1] <= 0 or Xs_train.shape[2] <= 0:
+            logging.error(f"Invalid dimensions in LSTM input: {Xs_train.shape}")
+            raise ValueError(f"Invalid dimensions in LSTM input: {Xs_train.shape}")
+        
+        logging.debug(f"[{target}] LSTM input shape validated: {Xs_train.shape}")
+        
         units = min(128, max(16, Xs_train.shape[0] // 2))
         model = Sequential([
-            Input(shape=(Xs_train.shape[1], Xs_train.shape[2])),
-            LSTM(units, activation='tanh'),
+            LSTM(units, activation='tanh', input_shape=(Xs_train.shape[1], Xs_train.shape[2])),
             Dense(units // 2, activation='relu'),
             Dense(1)
         ])

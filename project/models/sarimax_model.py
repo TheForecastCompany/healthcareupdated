@@ -163,7 +163,19 @@ def run_sarimax(train_df: pd.DataFrame, test_df: pd.DataFrame, features: list[st
 
     # --- Forecast ---
     try:
-        sarimax_forecast = model.get_forecast(steps=len(test_df), exog=exog_test)
+        # Ensure exog_test has the same columns as exog_train if both exist
+        if exog_train is not None and exog_test is not None:
+            # Align columns to match training data
+            exog_test_aligned = exog_test.reindex(columns=exog_train.columns, fill_value=0.0)
+            sarimax_forecast = model.get_forecast(steps=len(test_df), exog=exog_test_aligned)
+        elif exog_train is not None:
+            # If we have exog_train but no exog_test, create zeros
+            exog_test_zeros = pd.DataFrame(0, index=test_df.index, columns=exog_train.columns)
+            sarimax_forecast = model.get_forecast(steps=len(test_df), exog=exog_test_zeros)
+        else:
+            # No exogenous variables
+            sarimax_forecast = model.get_forecast(steps=len(test_df))
+        
         preds = pd.Series(sarimax_forecast.predicted_mean, index=test_df.index)
     except Exception as e:
         logging.error(f"[{target}] Forecast failed: {e}")

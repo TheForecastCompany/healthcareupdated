@@ -351,7 +351,7 @@ def forecast_with_confidence_intervals(
                             X_base = X_current[base_feats].fillna(0)
                             
                             if base_name.upper() in ["ARIMA", "SARIMAX"]:
-                                pred = base_model.forecast(steps=1)[0]
+                                pred = base_model.predict(n_periods=1, X=X_base.iloc[[-1]] if hasattr(base_model, 'exog_names') and base_model.exog_names else None)[0]
                             else:
                                 pred = base_model.predict(X_base.iloc[[-1]])[0]
                             
@@ -387,6 +387,8 @@ def forecast_with_confidence_intervals(
                     
                     if hasattr(model, 'forecast'):
                         pred = model.forecast(steps=1)[0]
+                    elif hasattr(model, 'predict') and 'n_periods' in model.predict.__code__.co_varnames:
+                        pred = model.predict(n_periods=1, X=X_model.iloc[[-1]] if hasattr(model, 'exog_names') and model.exog_names else None)[0]
                     else:
                         pred = model.predict(X_model.iloc[[-1]])[0]
                     

@@ -240,7 +240,7 @@ def run_hybrid_model(
             y_scaled = scaler_y.fit_transform(residuals_clipped.values.reshape(-1,1))
             adj_lookback = min(LOOKBACK, len(X_scaled), len(test_df))
             X_seq, y_seq = _to_sequences(X_scaled, y_scaled, lookback=adj_lookback)
-            logging.debug(f"[{target}] N-BEATS sequences: X_seq={X_seq.shape}, y_seq={y_seq.shape}")
+            logging.debug(f"[{target}] N-BEATS sequences: X_seq={X_seq.shape}, y_seq={y_seq.shape}, X_seq type={type(X_seq)}, y_seq type={type(y_seq)}")
             if X_seq.size>0:
                 ml_model = NBeatsModel(
                     lookback=adj_lookback,
@@ -277,7 +277,7 @@ def run_hybrid_model(
             y_scaled = scaler_y.fit_transform(residuals_clipped.values.reshape(-1,1))
             adj_lookback = min(LOOKBACK, len(X_scaled), len(test_df))
             X_seq, y_seq = _to_sequences(X_scaled, y_scaled, lookback=adj_lookback)
-            logging.debug(f"[{target}] TCN sequences: X_seq={X_seq.shape}, y_seq={y_seq.shape}")
+            logging.debug(f"[{target}] TCN sequences: X_seq={X_seq.shape}, y_seq={y_seq.shape}, X_seq type={type(X_seq)}, y_seq type={type(y_seq)}")
             if X_seq.size>0:
                 ml_model = TCNModel(
                     lookback=adj_lookback,
@@ -316,8 +316,7 @@ def run_hybrid_model(
             logging.debug(f"[{target}] LSTM sequences: X_seq={X_seq.shape}, y_seq={y_seq.shape}")
             if X_seq.size>0:
                 ml_model = Sequential([
-                    Input(shape=(X_seq.shape[1], X_seq.shape[2])),
-                    LSTM(64, activation="tanh"),
+                    LSTM(64, activation="tanh", input_shape=(X_seq.shape[1], X_seq.shape[2])),
                     Dense(32, activation="relu"),
                     Dense(1)
                 ])

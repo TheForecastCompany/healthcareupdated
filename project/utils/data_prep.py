@@ -17,11 +17,19 @@ def auto_format_csv(file_path: str, freq: str = FREQ) -> pd.DataFrame:
     """Load CSV, normalize columns, set index to DATE_COLUMN, and resample numeric data."""
     try:
         df = pd.read_csv(file_path)
-        df.columns = [c.lower().strip() for c in df.columns]
+        # Preserve original case for target columns and date column, lowercase others
+        target_cols_lower = [c.lower().strip() for c in TARGET_COLUMNS]
+        date_col_lower = DATE_COLUMN.lower().strip()
+        df.columns = [c.lower().strip() if c.lower().strip() not in target_cols_lower and c.lower().strip() != date_col_lower else c.strip() for c in df.columns]
         if DATE_COLUMN not in df.columns:
             raise ValueError(f"CSV must have a date column named '{DATE_COLUMN}'")
         df[DATE_COLUMN] = pd.to_datetime(df[DATE_COLUMN], errors='coerce')
         df = df.sort_values(DATE_COLUMN).set_index(DATE_COLUMN)
+
+        # Convert target columns to numeric before resampling
+        for target in TARGET_COLUMNS:
+            if target in df.columns:
+                df[target] = pd.to_numeric(df[target], errors='coerce')
 
         # Resample numeric columns
         df_sum = df.select_dtypes(include=[np.number]).resample(freq).sum()

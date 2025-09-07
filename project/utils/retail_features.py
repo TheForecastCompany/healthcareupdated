@@ -70,48 +70,50 @@ def add_retail_lag_features(df: pd.DataFrame, targets: List[str], max_lag: int =
         s = pd.to_numeric(df[target], errors="coerce")
         
         # Extended lags (more important for retail)
+        # Convert target name to safe format (replace spaces with underscores)
+        target_safe = target.replace(' ', '_')
         for lag in range(1, min(max_lag + 1, len(s))):
-            feats_dict[f'exog_{target}_lag{lag}'] = s.shift(lag)
+            feats_dict[f'exog_{target_safe}_lag{lag}'] = s.shift(lag)
         
         # Seasonal lags (52 weeks for yearly seasonality) - only if we have enough data
         if len(s) > 52:
-            feats_dict[f'exog_{target}_lag52'] = s.shift(52)
+            feats_dict[f'exog_{target_safe}_lag52'] = s.shift(52)
         if len(s) > 104:
-            feats_dict[f'exog_{target}_lag104'] = s.shift(104)  # 2 years
+            feats_dict[f'exog_{target_safe}_lag104'] = s.shift(104)  # 2 years
         
         s_shifted = s.shift(1)
         
         # Multiple rolling windows (reduced set for performance)
         for window in [3, 4, 8, 12, 26]:
             if len(s_shifted) >= window:
-                feats_dict[f'exog_{target}_rollmean_{window}'] = s_shifted.rolling(window, min_periods=1).mean()
-                feats_dict[f'exog_{target}_rollstd_{window}'] = s_shifted.rolling(window, min_periods=1).std()
+                feats_dict[f'exog_{target_safe}_rollmean_{window}'] = s_shifted.rolling(window, min_periods=1).mean()
+                feats_dict[f'exog_{target_safe}_rollstd_{window}'] = s_shifted.rolling(window, min_periods=1).std()
         
         # Exponential moving averages (reduced set)
         for alpha in [0.1, 0.3]:
-            feats_dict[f'exog_{target}_ema_{alpha}'] = s_shifted.ewm(alpha=alpha).mean()
+            feats_dict[f'exog_{target_safe}_ema_{alpha}'] = s_shifted.ewm(alpha=alpha).mean()
         
         # Differences and percentage changes (reduced set)
         for diff in [1, 7, 14, 28]:
             if len(s_shifted) > diff:
-                feats_dict[f'exog_{target}_diff{diff}'] = s_shifted.diff(diff)
-                feats_dict[f'exog_{target}_pct{diff}'] = s_shifted.pct_change(diff)
+                feats_dict[f'exog_{target_safe}_diff{diff}'] = s_shifted.diff(diff)
+                feats_dict[f'exog_{target_safe}_pct{diff}'] = s_shifted.pct_change(diff)
         
         # Volatility features
         if len(s_shifted) >= 4:
-            feats_dict[f'exog_{target}_volatility_4'] = s_shifted.rolling(4).std()
+            feats_dict[f'exog_{target_safe}_volatility_4'] = s_shifted.rolling(4).std()
         if len(s_shifted) >= 12:
-            feats_dict[f'exog_{target}_volatility_12'] = s_shifted.rolling(12).std()
+            feats_dict[f'exog_{target_safe}_volatility_12'] = s_shifted.rolling(12).std()
         
         # Momentum features
         if len(s_shifted) > 4:
-            feats_dict[f'exog_{target}_momentum_4'] = s_shifted / s_shifted.shift(4) - 1
+            feats_dict[f'exog_{target_safe}_momentum_4'] = s_shifted / s_shifted.shift(4) - 1
         if len(s_shifted) > 12:
-            feats_dict[f'exog_{target}_momentum_12'] = s_shifted / s_shifted.shift(12) - 1
+            feats_dict[f'exog_{target_safe}_momentum_12'] = s_shifted / s_shifted.shift(12) - 1
         
         # Acceleration (second derivative)
         if len(s_shifted) > 2:
-            feats_dict[f'exog_{target}_acceleration'] = s_shifted.diff().diff()
+            feats_dict[f'exog_{target_safe}_acceleration'] = s_shifted.diff().diff()
     
     # Create DataFrame from dictionary
     if feats_dict:
