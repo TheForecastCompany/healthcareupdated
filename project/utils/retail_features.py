@@ -147,19 +147,24 @@ def add_retail_interaction_features(df: pd.DataFrame, targets: List[str]) -> pd.
                 s1 = pd.to_numeric(df[target1], errors="coerce")
                 s2 = pd.to_numeric(df[target2], errors="coerce")
                 
+                # Normalize target names for feature naming (replace spaces with underscores)
+                target1_norm = target1.replace(' ', '_')
+                target2_norm = target2.replace(' ', '_')
+                
                 # Ratio features
-                feats_dict[f'exog_{target1}_to_{target2}_ratio'] = s1 / (s2 + 1e-8)
-                feats_dict[f'exog_{target2}_to_{target1}_ratio'] = s2 / (s1 + 1e-8)
+                feats_dict[f'exog_{target1_norm}_to_{target2_norm}_ratio'] = s1 / (s2 + 1e-8)
+                feats_dict[f'exog_{target2_norm}_to_{target1_norm}_ratio'] = s2 / (s1 + 1e-8)
                 
                 # Product features
-                feats_dict[f'exog_{target1}_times_{target2}'] = s1 * s2
+                feats_dict[f'exog_{target1_norm}_times_{target2_norm}'] = s1 * s2
     
     # Market share features (if multiple targets represent different products/categories)
     if len(targets) > 1:
         total_sales = df[targets].sum(axis=1)
         for target in targets:
             if target in df.columns:
-                feats_dict[f'exog_{target}_market_share'] = df[target] / (total_sales + 1e-8)
+                target_norm = target.replace(' ', '_')
+                feats_dict[f'exog_{target_norm}_market_share'] = df[target] / (total_sales + 1e-8)
     
     # Create DataFrame from dictionary
     if feats_dict:

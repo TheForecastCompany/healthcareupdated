@@ -93,11 +93,13 @@ def run_meta_ensemble(oof_preds_by_model: dict[str, pd.Series], oof_true: pd.Ser
         # Add regularization and limit depth/iterations to curb overfitting
         meta_model = HistGradientBoostingRegressor(
             random_state=42,
-            max_depth=3,
-            max_iter=200,
-            learning_rate=0.05,
-            l2_regularization=0.1,
-            early_stopping=True
+            max_depth=2,  # Reduced depth
+            max_iter=100,  # Reduced iterations
+            learning_rate=0.01,  # Lower learning rate
+            l2_regularization=1.0,  # Increased regularization
+            early_stopping=True,
+            validation_fraction=0.2,  # More validation data
+            n_iter_no_change=10  # Early stopping patience
         )
         meta_model.fit(X, y)
         meta_preds = pd.Series(meta_model.predict(X), index=all_idx, name="meta_pred")

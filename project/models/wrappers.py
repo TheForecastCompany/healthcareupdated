@@ -93,10 +93,28 @@ def wrap_lstm(train_X, test_X, y_train, y_test, features, target):
     Wrapper for the robust run_lstm function.
     Handles safe predictions and metadata formatting.
     """
+    logging.debug(f"[{target}] ===== LSTM WRAPPER DEBUG =====")
+    logging.debug(f"[{target}] train_X shape: {train_X.shape}, columns: {list(train_X.columns)}")
+    logging.debug(f"[{target}] test_X shape: {test_X.shape}, columns: {list(test_X.columns)}")
+    logging.debug(f"[{target}] y_train shape: {y_train.shape}, type: {type(y_train)}")
+    logging.debug(f"[{target}] y_test shape: {y_test.shape}, type: {type(y_test)}")
+    logging.debug(f"[{target}] features: {features}")
+    logging.debug(f"[{target}] target: {target}")
+    
+    # Create combined DataFrames
+    train_df = train_X.join(y_train)
+    test_df = test_X.join(y_test)
+    
+    logging.debug(f"[{target}] train_df shape: {train_df.shape}, columns: {list(train_df.columns)}")
+    logging.debug(f"[{target}] test_df shape: {test_df.shape}, columns: {list(test_df.columns)}")
+    logging.debug(f"[{target}] target in train_df: {target in train_df.columns}")
+    logging.debug(f"[{target}] target in test_df: {target in test_df.columns}")
+    logging.debug(f"[{target}] ==============================")
+    
     # Call the new run_lstm function directly
     model, preds, metadata = run_lstm(
-        train_df=train_X.join(y_train),
-        test_df=test_X.join(y_test),
+        train_df=train_df,
+        test_df=test_df,
         features=features,
         target=target
     )
@@ -119,10 +137,28 @@ def wrap_nbeats(train_X, test_X, y_train, y_test, features, target):
     Wrapper for the N-BEATS model.
     Handles safe predictions and metadata formatting.
     """
+    logging.debug(f"[{target}] ===== N-BEATS WRAPPER DEBUG =====")
+    logging.debug(f"[{target}] train_X shape: {train_X.shape}, columns: {list(train_X.columns)}")
+    logging.debug(f"[{target}] test_X shape: {test_X.shape}, columns: {list(test_X.columns)}")
+    logging.debug(f"[{target}] y_train shape: {y_train.shape}, type: {type(y_train)}")
+    logging.debug(f"[{target}] y_test shape: {y_test.shape}, type: {type(y_test)}")
+    logging.debug(f"[{target}] features: {features}")
+    logging.debug(f"[{target}] target: {target}")
+    
+    # Create combined DataFrames
+    train_df = train_X.join(y_train)
+    test_df = test_X.join(y_test)
+    
+    logging.debug(f"[{target}] train_df shape: {train_df.shape}, columns: {list(train_df.columns)}")
+    logging.debug(f"[{target}] test_df shape: {test_df.shape}, columns: {list(test_df.columns)}")
+    logging.debug(f"[{target}] target in train_df: {target in train_df.columns}")
+    logging.debug(f"[{target}] target in test_df: {target in test_df.columns}")
+    logging.debug(f"[{target}] ================================")
+    
     # Call the run_nbeats function directly
     model, preds, metadata = run_nbeats(
-        train_df=train_X.join(y_train),
-        test_df=test_X.join(y_test),
+        train_df=train_df,
+        test_df=test_df,
         features=features,
         target=target
     )
@@ -145,10 +181,28 @@ def wrap_tcn(train_X, test_X, y_train, y_test, features, target):
     Wrapper for the TCN model.
     Handles safe predictions and metadata formatting.
     """
+    logging.debug(f"[{target}] ===== TCN WRAPPER DEBUG =====")
+    logging.debug(f"[{target}] train_X shape: {train_X.shape}, columns: {list(train_X.columns)}")
+    logging.debug(f"[{target}] test_X shape: {test_X.shape}, columns: {list(test_X.columns)}")
+    logging.debug(f"[{target}] y_train shape: {y_train.shape}, type: {type(y_train)}")
+    logging.debug(f"[{target}] y_test shape: {y_test.shape}, type: {type(y_test)}")
+    logging.debug(f"[{target}] features: {features}")
+    logging.debug(f"[{target}] target: {target}")
+    
+    # Create combined DataFrames
+    train_df = train_X.join(y_train)
+    test_df = test_X.join(y_test)
+    
+    logging.debug(f"[{target}] train_df shape: {train_df.shape}, columns: {list(train_df.columns)}")
+    logging.debug(f"[{target}] test_df shape: {test_df.shape}, columns: {list(test_df.columns)}")
+    logging.debug(f"[{target}] target in train_df: {target in train_df.columns}")
+    logging.debug(f"[{target}] target in test_df: {target in test_df.columns}")
+    logging.debug(f"[{target}] ==============================")
+    
     # Call the run_tcn function directly
     model, preds, metadata = run_tcn(
-        train_df=train_X.join(y_train),
-        test_df=test_X.join(y_test),
+        train_df=train_df,
+        test_df=test_df,
         features=features,
         target=target
     )

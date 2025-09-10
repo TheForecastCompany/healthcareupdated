@@ -86,6 +86,10 @@ def run_lstm(
 
     Xs_train, ys_train = to_sequences(X_train_scaled, y_train_scaled)
     
+    # Ensure proper data types to prevent corruption
+    Xs_train = Xs_train.astype(np.float32)
+    ys_train = ys_train.astype(np.float32)
+    
     # Debug logging for sequence shapes
     logging.debug(f"[{target}] Xs_train shape: {Xs_train.shape}, ys_train shape: {ys_train.shape}")
     logging.debug(f"[{target}] Xs_train dtype: {Xs_train.dtype}, ys_train dtype: {ys_train.dtype}")

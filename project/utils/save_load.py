@@ -22,6 +22,7 @@ def save_model(target: str, best_model_name: str, best_model: Any, features: lis
     """Save model (Keras, sklearn, hybrid, or meta-ensemble) plus metadata."""
     import os, logging, joblib
     from tensorflow.keras.models import Model, Sequential
+    import tensorflow as tf
 
     if not os.path.exists(MODEL_DIR):
         os.makedirs(MODEL_DIR, exist_ok=True)
@@ -32,16 +33,30 @@ def save_model(target: str, best_model_name: str, best_model: Any, features: lis
         # --- Keras ---
         if isinstance(best_model, (Model, Sequential)):
             keras_path = base_path + "_keras"
-            best_model.save(keras_path)
+            
+            # Clear any existing graph state to prevent corruption
+            tf.keras.backend.clear_session()
+            
+            # Save in H5 format for better compatibility
+            best_model.save(keras_path + ".h5", save_format='h5')
+            
+            # Also save the model architecture and weights separately for robustness
+            model_config = best_model.to_json()
+            weights_path = keras_path + "_weights.h5"
+            best_model.save_weights(weights_path)
+            
             payload = {
                 "target": target,
                 "model_name": best_model_name,
                 "model": None,
                 "features": features,
-                "keras_path": keras_path,
+                "keras_path": keras_path + ".h5",
+                "model_config": model_config,
+                "weights_path": weights_path,
             }
             joblib.dump(payload, base_path + "_meta.pkl")
-            return keras_path
+            logging.info(f"[{target}] Keras model saved to {keras_path}.h5 with config and weights")
+            return keras_path + ".h5"
 
         # --- Meta-ensemble dict ---
         elif isinstance(best_model, dict) and all(k in best_model for k in ["meta_model", "base_models", "base_features"]):
@@ -96,8 +111,29 @@ def load_model(target: str) -> tuple[str, Any, list[str]]:
 
     # --- Keras handling ---
     if model is None and "keras_path" in payload:
-        from tensorflow.keras.models import load_model
-        model = load_model(payload["keras_path"])
+        from tensorflow.keras.models import load_model, model_from_json
+        import tensorflow as tf
+        
+        # Clear any existing graph state before loading
+        tf.keras.backend.clear_session()
+        
+        try:
+            # Try loading the full model first
+            model = load_model(payload["keras_path"])
+            logging.debug(f"[load_model] Loaded Keras model from {payload['keras_path']}")
+        except Exception as e:
+            logging.warning(f"[load_model] Failed to load full model, trying config+weights: {e}")
+            try:
+                # Fallback: load from config and weights
+                if "model_config" in payload and "weights_path" in payload:
+                    model = model_from_json(payload["model_config"])
+                    model.load_weights(payload["weights_path"])
+                    logging.debug(f"[load_model] Loaded Keras model from config+weights")
+                else:
+                    raise ValueError("No fallback model config/weights available")
+            except Exception as e2:
+                logging.error(f"[load_model] Failed to load Keras model: {e2}")
+                raise e2
 
     # --- Meta-ensemble validation ---
     if isinstance(model, dict) and all(k in model for k in ["meta_model", "base_models", "base_features"]):
@@ -200,6 +236,23 @@ def predict(
                         logging.debug(f"[predict]{step_info} SARIMAX exog sample:\n{exog[-5:]}")
                     pred_base = submodel.get_forecast(steps=1, exog=exog).predicted_mean.flatten()
                     logging.debug(f"[predict]{step_info} SARIMAX prediction: {pred_base}")
+
+                # ---- N-BEATS and TCN handling ----
+                elif name.upper() in ["N-BEATS", "NBEATS", "TCN"]:
+                    # These models need 3D sequences like LSTM
+                    lookback = min(getattr(submodel, "lookback", 8), len(X))
+                    X_seq = x_base.values[-lookback:].reshape(1, lookback, len(feats))
+                    logging.debug(f"[predict]{step_info} {name} X_seq shape: {X_seq.shape}")
+                    
+                    # Validate sequence shape
+                    if len(X_seq.shape) != 3 or X_seq.shape[1] != lookback or X_seq.shape[2] != len(feats):
+                        logging.error(f"[predict]{step_info} {name} invalid sequence shape: {X_seq.shape}")
+                        pred_base = np.array([0.0])
+                    else:
+                        pred_base = submodel.predict(X_seq, verbose=0).flatten()
+                        if hasattr(submodel, "scaler_y"):
+                            pred_base = submodel.scaler_y.inverse_transform(pred_base.reshape(-1, 1)).flatten()
+                    logging.debug(f"[predict]{step_info} {name} prediction: {pred_base}")
 
                 # ---- Other models ----
                 else:

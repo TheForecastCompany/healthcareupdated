@@ -11,7 +11,7 @@ from .config import (
     MODEL_DIR, FORECAST_WEEKS, LOOKBACK, FORCE_META_ENSEMBLE
 )
 from .utils.data_prep import auto_format_csv, create_features_combined
-from .utils.retail_features import create_retail_features_combined
+from .utils.retail_features_simple import create_retail_features_combined
 from .core.cross_validation import time_series_cv_predict
 from .core.meta_ensemble import run_meta_ensemble, select_best
 from .utils.save_load import save_model, load_model
@@ -99,7 +99,7 @@ def _train_for_target(
                 train_df=df_numeric,
                 test_df=df_numeric.iloc[[-1]],
                 targets=TARGET_COLUMNS,  # Use all targets to ensure consistent features
-                max_lag=8,
+                max_lag=5,
                 iterative=False
             )
         except Exception as e:
@@ -227,18 +227,16 @@ def _train_for_target(
 
     # --- Save best model ---
     try:
-        if 'keras' in str(type(best_model_obj)).lower() or 'sequential' in str(type(best_model_obj)).lower():
-            keras_path = os.path.join(MODEL_DIR, f"{target}_best_model_keras")
-            best_model_obj.save(keras_path, save_format='h5')
-            logging.info(f"[{target}] Keras model saved to {keras_path}.h5")
-        else:
-            # Save non-Keras models using the save_model function
-            save_model(target, best_name, best_model_obj, feature_names)
-            logging.info(f"[{target}] Non-Keras model saved to "
-                         f"{os.path.join(MODEL_DIR, f'{target}_best_model.pkl')}")
+        # Always use the save_model function for consistent saving
+        save_model(target, best_name, best_model_obj, feature_names)
+        logging.info(f"[{target}] Model saved successfully")
     except Exception as e:
         logging.error(f"[{target}] Failed to save best model '{best_name}': {e}", exc_info=True)
         raise RuntimeError(f"Failed to save best model for target '{target}'") from e
+    
+    # Clear TensorFlow session after each target to prevent cross-contamination
+    import tensorflow as tf
+    tf.keras.backend.clear_session()
 
     logging.info(f"[{target}] Training complete. Best model: {best_name}")
     if FORCE_META_ENSEMBLE and best_name == "Meta-Ensemble":
@@ -385,6 +383,10 @@ def main():
     import pandas as pd
     import numpy as np
     from sklearn.impute import SimpleImputer
+    import tensorflow as tf
+
+    # Clear any existing TensorFlow graph state to prevent corruption
+    tf.keras.backend.clear_session()
 
     logging.info(f">>> Running main from: {__file__}")
 
@@ -664,7 +666,7 @@ def main():
         X_next = pd.DataFrame(index=[next_date])
 
         # Use the fixed consistent feature generation
-        X_next = update_features_consistent(df, X_next, TARGET_COLUMNS, max_lag=5)
+        X_next = update_features_consistent(df, X_next, TARGET_COLUMNS, max_lag=8)
 
         # Use FORECAST_WEEKS from config (now represents days for daily data)
 

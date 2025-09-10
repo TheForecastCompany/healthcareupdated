@@ -20,7 +20,25 @@ def auto_format_csv(file_path: str, freq: str = FREQ) -> pd.DataFrame:
         # Preserve original case for target columns and date column, lowercase others
         target_cols_lower = [c.lower().strip() for c in TARGET_COLUMNS]
         date_col_lower = DATE_COLUMN.lower().strip()
-        df.columns = [c.lower().strip() if c.lower().strip() not in target_cols_lower and c.lower().strip() != date_col_lower else c.strip() for c in df.columns]
+        
+        # Create a mapping from lowercase to original case for preservation
+        preserve_mapping = {}
+        for target in TARGET_COLUMNS:
+            preserve_mapping[target.lower().strip()] = target
+        preserve_mapping[DATE_COLUMN.lower().strip()] = DATE_COLUMN
+        
+        # Apply column name normalization
+        new_columns = []
+        for col in df.columns:
+            col_lower = col.lower().strip()
+            if col_lower in preserve_mapping:
+                new_columns.append(preserve_mapping[col_lower])
+                logging.debug(f"Preserved column: '{col}' -> '{preserve_mapping[col_lower]}'")
+            else:
+                new_columns.append(col_lower)
+                logging.debug(f"Lowercased column: '{col}' -> '{col_lower}'")
+        df.columns = new_columns
+        logging.debug(f"Final columns after mapping: {list(df.columns)}")
         if DATE_COLUMN not in df.columns:
             raise ValueError(f"CSV must have a date column named '{DATE_COLUMN}'")
         df[DATE_COLUMN] = pd.to_datetime(df[DATE_COLUMN], errors='coerce')

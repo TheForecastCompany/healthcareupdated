@@ -53,6 +53,10 @@ def _safe_exog_for_sarimax(df: pd.DataFrame, features: list[str]) -> pd.DataFram
 
 
 def _build_lstm_residual_model(X_train: np.ndarray, y_train: np.ndarray) -> Sequential:
+    # Validate input shape
+    if len(X_train.shape) < 3 or X_train.shape[1] is None or X_train.shape[2] is None:
+        raise ValueError(f"Invalid input shape for LSTM residual model: {X_train.shape}")
+    
     model = Sequential(
         [
             LSTM(64, activation="tanh", input_shape=(X_train.shape[1], X_train.shape[2])),
@@ -63,6 +67,7 @@ def _build_lstm_residual_model(X_train: np.ndarray, y_train: np.ndarray) -> Sequ
     model.compile(optimizer="adam", loss="mse")
     model.fit(X_train, y_train, epochs=LSTM_EPOCHS, batch_size=LSTM_BATCH, verbose=0)
     logging.debug(f"LSTM model trained with input shape: {X_train.shape}")
+    
     return model
 
 
@@ -241,7 +246,12 @@ def run_hybrid_model(
             adj_lookback = min(LOOKBACK, len(X_scaled), len(test_df))
             X_seq, y_seq = _to_sequences(X_scaled, y_scaled, lookback=adj_lookback)
             logging.debug(f"[{target}] N-BEATS sequences: X_seq={X_seq.shape}, y_seq={y_seq.shape}, X_seq type={type(X_seq)}, y_seq type={type(y_seq)}")
-            if X_seq.size>0:
+            
+            # Additional validation for N-BEATS
+            if X_seq.size > 0 and (len(X_seq.shape) < 3 or X_seq.shape[1] is None or X_seq.shape[2] is None):
+                logging.error(f"Invalid sequence shape for N-BEATS: {X_seq.shape}")
+                ml_model = None
+            elif X_seq.size>0:
                 ml_model = NBeatsModel(
                     lookback=adj_lookback,
                     forecast_horizon=1,
@@ -278,7 +288,12 @@ def run_hybrid_model(
             adj_lookback = min(LOOKBACK, len(X_scaled), len(test_df))
             X_seq, y_seq = _to_sequences(X_scaled, y_scaled, lookback=adj_lookback)
             logging.debug(f"[{target}] TCN sequences: X_seq={X_seq.shape}, y_seq={y_seq.shape}, X_seq type={type(X_seq)}, y_seq type={type(y_seq)}")
-            if X_seq.size>0:
+            
+            # Additional validation for TCN
+            if X_seq.size > 0 and (len(X_seq.shape) < 3 or X_seq.shape[1] is None or X_seq.shape[2] is None):
+                logging.error(f"Invalid sequence shape for TCN: {X_seq.shape}")
+                ml_model = None
+            elif X_seq.size>0:
                 ml_model = TCNModel(
                     lookback=adj_lookback,
                     forecast_horizon=1,
@@ -313,16 +328,30 @@ def run_hybrid_model(
             y_scaled = scaler_y.fit_transform(residuals_clipped.values.reshape(-1,1))
             adj_lookback = min(LOOKBACK, len(X_scaled), len(test_df))
             X_seq, y_seq = _to_sequences(X_scaled, y_scaled, lookback=adj_lookback)
+            logging.debug(f"[{target}] ===== HYBRID LSTM SEQUENCE DEBUG =====")
+            logging.debug(f"[{target}] X_scaled shape: {X_scaled.shape}, dtype: {X_scaled.dtype}")
+            logging.debug(f"[{target}] y_scaled shape: {y_scaled.shape}, dtype: {y_scaled.dtype}")
+            logging.debug(f"[{target}] adj_lookback: {adj_lookback}")
             logging.debug(f"[{target}] LSTM sequences: X_seq={X_seq.shape}, y_seq={y_seq.shape}")
+            logging.debug(f"[{target}] X_seq type: {type(X_seq)}, y_seq type: {type(y_seq)}")
+            if X_seq.size > 0:
+                logging.debug(f"[{target}] X_seq has NaN: {np.isnan(X_seq).any()}")
+                logging.debug(f"[{target}] y_seq has NaN: {np.isnan(y_seq).any()}")
+            logging.debug(f"[{target}] ======================================")
             if X_seq.size>0:
-                ml_model = Sequential([
-                    LSTM(64, activation="tanh", input_shape=(X_seq.shape[1], X_seq.shape[2])),
-                    Dense(32, activation="relu"),
-                    Dense(1)
-                ])
-                ml_model.compile(optimizer="adam", loss="mse")
-                ml_model.fit(X_seq, y_seq, epochs=LSTM_EPOCHS, batch_size=LSTM_BATCH, verbose=0)
-                logging.debug(f"[{target}] LSTM trained")
+                # Validate input shape
+                if len(X_seq.shape) < 3 or X_seq.shape[1] is None or X_seq.shape[2] is None:
+                    logging.error(f"Invalid input shape for hybrid LSTM: {X_seq.shape}")
+                    ml_model = None
+                else:
+                    ml_model = Sequential([
+                        LSTM(64, activation="tanh", input_shape=(X_seq.shape[1], X_seq.shape[2])),
+                        Dense(32, activation="relu"),
+                        Dense(1)
+                    ])
+                    ml_model.compile(optimizer="adam", loss="mse")
+                    ml_model.fit(X_seq, y_seq, epochs=LSTM_EPOCHS, batch_size=LSTM_BATCH, verbose=0)
+                    logging.debug(f"[{target}] LSTM trained")
             else:
                 logging.warning(f"[{target}] No sequences generated for LSTM, using fallback")
                 ml_model = None

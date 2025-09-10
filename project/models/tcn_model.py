@@ -98,13 +98,27 @@ class TCNModel:
         
     def _build_model(self, input_shape):
         """Build TCN model architecture."""
+        logging.debug(f"===== TCN MODEL BUILD DEBUG =====")
+        logging.debug(f"input_shape: {input_shape}")
+        logging.debug(f"input_shape type: {type(input_shape)}")
+        logging.debug(f"len(input_shape): {len(input_shape)}")
+        if len(input_shape) >= 1:
+            logging.debug(f"input_shape[0]: {input_shape[0]}")
+        if len(input_shape) >= 2:
+            logging.debug(f"input_shape[1]: {input_shape[1]}")
+        if len(input_shape) >= 3:
+            logging.debug(f"input_shape[2]: {input_shape[2]}")
+        
         # Ensure input shape is valid
         if len(input_shape) < 3:
+            logging.error(f"Invalid input shape for TCN: {input_shape}")
             raise ValueError(f"Invalid input shape for TCN: {input_shape}")
         
         # Check for undefined dimensions
         if input_shape[1] is None or input_shape[2] is None:
             logging.error(f"Undefined dimensions in TCN input: {input_shape}")
+            logging.error(f"input_shape[1] is None: {input_shape[1] is None}")
+            logging.error(f"input_shape[2] is None: {input_shape[2] is None}")
             raise ValueError(f"Undefined dimensions in TCN input: {input_shape}")
         
         # Check for valid dimensions
@@ -113,7 +127,10 @@ class TCNModel:
             raise ValueError(f"Invalid dimensions in TCN input: {input_shape}")
         
         logging.debug(f"TCN input shape validated: {input_shape}")
+        logging.debug(f"Creating Input layer with shape: ({input_shape[1]}, {input_shape[2]})")
         inputs = Input(shape=(input_shape[1], input_shape[2]), name='inputs')
+        logging.debug(f"TCN Input layer created successfully")
+        logging.debug(f"=====================================")
         
         # TCN blocks with increasing dilation rates
         x = inputs
@@ -151,9 +168,9 @@ class TCNModel:
         """Fit the TCN model."""
         # Convert to numpy arrays if needed
         if hasattr(X, 'values'):
-            X = X.values
+            X = X.values.astype(np.float32)
         if hasattr(y, 'values'):
-            y = y.values
+            y = y.values.astype(np.float32)
         
         # Scale the data
         self.scaler_X = StandardScaler()
