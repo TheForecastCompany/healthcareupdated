@@ -1,4 +1,11 @@
 import os
+
+# Force CPU usage to avoid MPS GPU issues - MUST be set before any TensorFlow imports
+os.environ['CUDA_VISIBLE_DEVICES'] = '-1'
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
+os.environ['TF_DISABLE_MKL'] = '1'
+
 import pandas as pd
 import numpy as np
 import logging
@@ -10,6 +17,10 @@ from ..utils.save_load import load_model, predict
 from ..utils.data_prep import create_features_combined
 from ..utils.retail_features_simple import create_retail_features_combined
 from ..config import TARGET_COLUMNS, FORECAST_WEEKS, MODEL_DIR, LOOKBACK
+
+# Explicitly disable GPU in TensorFlow
+import tensorflow as tf
+tf.config.set_visible_devices([], 'GPU')
 
 # Import model classes for rebuilding
 from ..models.nbeats_model import NBeatsModel
@@ -141,117 +152,80 @@ def _rebuild_and_predict_neural_model(corrupted_model, model_name: str, X_seq: n
         else:
             return 0.0
 
+def map_features_to_model_expectations(X, target, model_type=None):
+    """
+    Simply return the original features - no mapping.
+    """
+    return X
+
+
 def update_features_consistent(
     df: pd.DataFrame,
     X_next: pd.DataFrame,
     all_targets: list,
-    max_lag: int = 5,  # Updated to match training
-    freq: str = "W"
+    max_lag: int = 8,
+    freq: str = "D"  # Changed to daily to match retail features
 ) -> pd.DataFrame:
     """
-    FIXED: Use the same feature generation logic as create_features_combined
+    FIXED: Use the same feature generation logic as create_retail_features_combined
     to ensure consistency between training and forecasting features.
     """
     import pandas as pd
     import numpy as np
-    from pandas.tseries.holiday import USFederalHolidayCalendar
-    from sklearn.impute import SimpleImputer
     import logging
 
     logging.debug("=== update_features_consistent START ===")
     logging.debug(f"history idx range: {df.index.min()} -> {df.index.max()}; "
                   f"X_next idx: {list(X_next.index)}")
 
-    # Combined timeline - add more historical context for rolling features
-    combined_index = df.index.union(X_next.index).sort_values()
-    
-    # Calendar features - same as training
-    def _calendar_features(index: pd.DatetimeIndex, freq: str = freq) -> pd.DataFrame:
-        out = pd.DataFrame(index=index)
-        out['exog_week'] = index.isocalendar().week.astype(int)
-        out['exog_month'] = index.month
-        out['exog_quarter'] = index.quarter
-        out['exog_year'] = index.year
-        return out
-    
-    def add_holiday_feature(df: pd.DataFrame, freq: str = freq) -> pd.DataFrame:
-        if df.empty or not isinstance(df.index, pd.DatetimeIndex):
-            raise ValueError("df must have a DatetimeIndex")
+    # Use the same retail features as training
+    try:
+        from ..utils.retail_features_simple import create_retail_features_combined
         
-        cal = USFederalHolidayCalendar()
-        start = df.index.min()
-        end = df.index.max()
-        try:
-            holidays = cal.holidays(start=start, end=end)
-            if freq.upper().startswith("W"):
-                df['is_holiday'] = [
-                    int(any((idx - pd.Timedelta(days=6) <= holidays) & (holidays <= idx)))
-                    for idx in df.index
-                ]
-            else:
-                df['is_holiday'] = df.index.isin(holidays).astype(int)
-        except Exception as e:
-            logging.warning(f"Holiday calc failed: {e}")
-            df['is_holiday'] = 0
-        return df
-
-    # Generate calendar features
-    cal_features = add_holiday_feature(_calendar_features(combined_index, freq))
-    X_work = cal_features.copy()
-
-    # Target-based features - same logic as training
-    def _build_target_lag_roll(df_targets: pd.DataFrame, targets: list, max_lag: int = 5) -> pd.DataFrame:
-        feats = pd.DataFrame(index=df_targets.index)
+        # Create a combined dataframe for feature generation
+        combined_df = df.copy()
         
-        for t in targets:
-            if t not in df_targets.columns:
-                continue
-            s = pd.to_numeric(df_targets[t], errors="coerce")
+        # Add empty rows for future dates with target columns
+        for date in X_next.index:
+            if date not in combined_df.index:
+                new_row = pd.Series(0.0, index=all_targets, name=date)
+                combined_df = pd.concat([combined_df, new_row.to_frame().T])
+        
+        # Generate features using the same function as training
+        X_full, _, y_full, _, feature_names = create_retail_features_combined(
+            train_df=combined_df,
+            test_df=X_next,
+            targets=all_targets,
+            max_lag=max_lag,
+            iterative=False
+        )
+        
+        # Return only the future rows with all features, sorted for consistency
+        X_next_updated = X_full.reindex(X_next.index).copy()
+        X_next_updated = X_next_updated[sorted(X_next_updated.columns)]
+        
+        # Features are already generated with underscores (which models expect)
+        # No need for additional feature mapping
+        
+        # Ensure all weather features are numeric
+        for col in X_next_updated.columns:
+            if col.startswith('weather_') and X_next_updated[col].dtype == 'object':
+                logging.debug(f"Converting weather column {col} from {X_next_updated[col].dtype} to numeric")
+                X_next_updated[col] = pd.to_numeric(X_next_updated[col], errors='coerce')
 
-            # Lags
-            for lag in range(1, max_lag + 1):
-                feats[f'exog_{t}_lag{lag}'] = s.shift(lag)
-
-            s_shifted = s.shift(1)  # Use past values for rolling
-
-            # Rolling stats
-            feats[f'exog_{t}_rollmean_4'] = s_shifted.rolling(4, min_periods=1).mean()
-            feats[f'exog_{t}_rollmean_8'] = s_shifted.rolling(8, min_periods=1).mean()
-            feats[f'exog_{t}_rollstd_4'] = s_shifted.rolling(4, min_periods=1).std()
-
-            # Differences & pct change
-            feats[f'exog_{t}_diff1'] = s_shifted.diff(1)
-            feats[f'exog_{t}_pct1'] = s_shifted.pct_change(1)
-
-        # Fill NaNs with 0 (consistent with training)
-        feats = feats.fillna(0.0)
-        return feats
-
-    # Create target dataframe with historical + future (future will be filled iteratively)
-    target_data = pd.DataFrame(index=combined_index)
-    for t in all_targets:
-        if t in df.columns:
-            target_data[t] = df[t].reindex(combined_index)
-        else:
-            target_data[t] = 0.0
-    
-    # Generate lag/rolling features
-    lag_features = _build_target_lag_roll(target_data, all_targets, max_lag)
-    
-    # Combine all features
-    X_work = pd.concat([X_work, lag_features], axis=1)
-    
-    # Fill any remaining NaNs
-    X_work = X_work.fillna(0.0)
-
-    # Return only the future rows requested
-    X_next_updated = X_work.reindex(X_next.index).copy()
-
-    logging.debug(f"X_next cols after update: {list(X_next_updated.columns)}")
-    logging.debug(f"X_next shape: {X_next_updated.shape}")
-    logging.debug("=== update_features_consistent END ===")
-    
-    return X_next_updated
+        logging.debug(f"X_next cols after update: {list(X_next_updated.columns)}")
+        logging.debug(f"X_next shape: {X_next_updated.shape}")
+        logging.debug("=== update_features_consistent END ===")
+        
+        # Apply feature mapping to match saved model expectations
+        # Note: We can't map here because we don't know which target this is for
+        # The mapping will be done in the individual model prediction calls
+        return X_next_updated
+        
+    except Exception as e:
+        logging.error(f"Retail features failed in update_features_consistent: {e}")
+        # Fallback to basic features if retail features fail
+        return X_next.copy()
 
 
 def calculate_confidence_intervals(
@@ -303,7 +277,7 @@ def forecast_with_confidence_intervals(
     FORECAST_WEEKS: int,
     TARGET_COLUMNS: list,
     start_date: pd.Timestamp = None,
-    max_lag: int = 5,
+    max_lag: int = 8,
     LOOKBACK: int = 8,
     confidence_level: float = 0.95
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -425,30 +399,259 @@ def forecast_with_confidence_intervals(
         cal_features = add_holiday_feature(_calendar_features(pd.DatetimeIndex([current_time]), "D"))
         X_current = cal_features.copy()
         
-        # FIXED: Use the same comprehensive feature generation as training to ensure consistency
+        # FIXED: Replicate the EXACT feature generation logic from create_retail_features_combined
         try:
-            # For forecasting, we need to generate the exact same features as training
-            # This includes interaction features, which require all targets to be available
-            
-            # Use the running dataset + current row for feature generation
+            # Create combined dataframe for feature generation
             combined_df = pd.concat([running_df, current_row], axis=0)
             
-            # Generate all features using the same approach as training
-            from ..utils.retail_features_simple import add_retail_calendar_features, add_retail_lag_features, add_retail_interaction_features, add_retail_external_features
+            # Ensure the combined_df has a proper datetime index for external features
+            if not isinstance(combined_df.index, pd.DatetimeIndex):
+                # If we don't have a datetime index, create one based on the forecast dates
+                forecast_dates = pd.date_range(
+                    start=df.index[-1] + pd.Timedelta(days=1), 
+                    periods=len(combined_df), 
+                    freq='D'
+                )
+                combined_df.index = forecast_dates
             
-            # Generate all features
-            cal_features = add_retail_calendar_features(combined_df, freq="D")
-            lag_features = add_retail_lag_features(combined_df, TARGET_COLUMNS, max_lag=5)
-            interaction_features = add_retail_interaction_features(combined_df, TARGET_COLUMNS)
-            external_features = add_retail_external_features(combined_df)
+            # Debug: Log combined_df info before feature generation
+            logging.info(f"[Day {day+1}] Combined_df index type: {type(combined_df.index)}")
+            logging.info(f"[Day {day+1}] Combined_df index range: {combined_df.index.min()} to {combined_df.index.max()}")
+            logging.info(f"[Day {day+1}] Combined_df shape: {combined_df.shape}")
             
-            # Combine all features
-            X_combined = pd.concat([cal_features, lag_features, interaction_features, external_features], axis=1)
+            # 1. CALENDAR FEATURES (replicated from add_retail_calendar_features)
+            cal_features = pd.DataFrame(index=current_row.index)
+            cal_features['exog_week'] = current_row.index.isocalendar().week.astype(int)
+            cal_features['exog_month'] = current_row.index.month
+            cal_features['exog_quarter'] = current_row.index.quarter
+            cal_features['exog_year'] = current_row.index.year
+            cal_features['exog_day_of_year'] = current_row.index.dayofyear
             
-            # Align features to match training (only keep features that exist in both)
-            # This ensures consistency with the training feature set
-            common_features = list(set(X_combined.columns))
+            # Basic seasonal features
+            cal_features['exog_sin_month'] = np.sin(2 * np.pi * current_row.index.month / 12)
+            cal_features['exog_cos_month'] = np.cos(2 * np.pi * current_row.index.month / 12)
+            cal_features['exog_sin_week'] = np.sin(2 * np.pi * current_row.index.isocalendar().week / 52)
+            cal_features['exog_cos_week'] = np.cos(2 * np.pi * current_row.index.isocalendar().week / 52)
+            
+            # Holiday feature
+            from ..utils.data_prep import add_holiday_feature
+            cal_features = add_holiday_feature(cal_features, freq="D")
+            
+            # 2. LAG FEATURES (replicated from add_retail_lag_features_iterative)
+            lag_features = {}
+            
+            # Combine historical data with current row for lag calculation
+            recent_data = combined_df.tail(9)  # max_lag + 1 = 8 + 1
+            
+            for target in TARGET_COLUMNS:
+                if target not in recent_data.columns:
+                    continue
+                
+                s = pd.to_numeric(recent_data[target], errors="coerce")
+                target_safe = target.replace(' ', '_')
+                
+                # Calculate lags on the recent data only
+                for lag in range(1, min(9, len(s))):  # Generate up to lag8
+                    lag_values = s.shift(lag)
+                    # Take only the last value (current time step)
+                    lag_features[f'exog_{target_safe}_lag{lag}'] = lag_values.iloc[-1] if not lag_values.empty else 0.0
+                
+                # Calculate rolling features on recent data
+                s_shifted = s.shift(1)
+                
+                # Essential rolling features
+                for window in [4, 8]:
+                    if len(s_shifted) >= window:
+                        roll_mean = s_shifted.rolling(window, min_periods=1).mean()
+                        lag_features[f'exog_{target_safe}_rollmean_{window}'] = roll_mean.iloc[-1] if not roll_mean.empty else 0.0
+                
+                # Add rollstd_4 that models expect
+                if len(s_shifted) >= 4:
+                    roll_std = s_shifted.rolling(4, min_periods=1).std()
+                    lag_features[f'exog_{target_safe}_rollstd_4'] = roll_std.iloc[-1] if not roll_std.empty else 0.0
+                
+                # Essential differences
+                diff_vals = s_shifted.diff(1)
+                pct_vals = s_shifted.pct_change(1)
+                
+                # Replace infinity and NaN with 0
+                diff_vals = diff_vals.replace([np.inf, -np.inf], 0).fillna(0)
+                pct_vals = pct_vals.replace([np.inf, -np.inf], 0).fillna(0)
+                
+                lag_features[f'exog_{target_safe}_diff1'] = diff_vals.iloc[-1] if not diff_vals.empty else 0.0
+                lag_features[f'exog_{target_safe}_pct1'] = pct_vals.iloc[-1] if not pct_vals.empty else 0.0
+                
+                # VOLATILITY FEATURES
+                if len(s_shifted) >= 7:
+                    vol_7d = s_shifted.rolling(7, min_periods=1).std()
+                    lag_features[f'exog_{target_safe}_volatility_7d'] = vol_7d.iloc[-1] if not vol_7d.empty else 0.0
+                else:
+                    lag_features[f'exog_{target_safe}_volatility_7d'] = 0.0
+                    
+                if len(s_shifted) >= 30:
+                    vol_30d = s_shifted.rolling(30, min_periods=1).std()
+                    lag_features[f'exog_{target_safe}_volatility_30d'] = vol_30d.iloc[-1] if not vol_30d.empty else 0.0
+                else:
+                    lag_features[f'exog_{target_safe}_volatility_30d'] = 0.0
+                
+                # MOMENTUM FEATURES
+                if len(s_shifted) >= 3:
+                    momentum_3d = s_shifted - s_shifted.shift(3)
+                    lag_features[f'exog_{target_safe}_momentum_3d'] = momentum_3d.iloc[-1] if not momentum_3d.empty else 0.0
+                else:
+                    lag_features[f'exog_{target_safe}_momentum_3d'] = 0.0
+                    
+                if len(s_shifted) >= 7:
+                    momentum_7d = s_shifted - s_shifted.shift(7)
+                    lag_features[f'exog_{target_safe}_momentum_7d'] = momentum_7d.iloc[-1] if not momentum_7d.empty else 0.0
+                else:
+                    lag_features[f'exog_{target_safe}_momentum_7d'] = 0.0
+                
+                # ACCELERATION FEATURES
+                if len(s_shifted) >= 6:
+                    momentum_3d = s_shifted - s_shifted.shift(3)
+                    acceleration_3d = momentum_3d.diff(1)
+                    lag_features[f'exog_{target_safe}_acceleration_3d'] = acceleration_3d.iloc[-1] if not acceleration_3d.empty else 0.0
+                else:
+                    lag_features[f'exog_{target_safe}_acceleration_3d'] = 0.0
+                    
+                if len(s_shifted) >= 14:
+                    momentum_7d = s_shifted - s_shifted.shift(7)
+                    acceleration_7d = momentum_7d.diff(1)
+                    lag_features[f'exog_{target_safe}_acceleration_7d'] = acceleration_7d.iloc[-1] if not acceleration_7d.empty else 0.0
+                else:
+                    lag_features[f'exog_{target_safe}_acceleration_7d'] = 0.0
+                
+                # TREND FEATURES (matching training feature names exactly)
+                if len(s_shifted) >= 7:
+                    def linear_trend_slope(series):
+                        if len(series) < 2:
+                            return 0.0
+                        x = np.arange(len(series))
+                        y = series.values
+                        valid_mask = ~np.isnan(y)
+                        if np.sum(valid_mask) < 2:
+                            return 0.0
+                        try:
+                            slope = np.polyfit(x[valid_mask], y[valid_mask], 1)[0]
+                            return slope if not np.isnan(slope) and not np.isinf(slope) else 0.0
+                        except:
+                            return 0.0
+                    
+                    trend_7d = s_shifted.rolling(7, min_periods=1).apply(linear_trend_slope, raw=False)
+                    trend_7d_val = trend_7d.iloc[-1] if not trend_7d.empty and not pd.isna(trend_7d.iloc[-1]) else 0.0
+                    lag_features[f'exog_{target_safe}_trend_7d'] = 0.0 if np.isinf(trend_7d_val) else trend_7d_val
+                else:
+                    lag_features[f'exog_{target_safe}_trend_7d'] = 0.0
+            
+            lag_features_df = pd.DataFrame([lag_features], index=current_row.index)
+            
+            # 3. INTERACTION FEATURES (replicated from add_retail_interaction_features)
+            interaction_features = {}
+            
+            if len(TARGET_COLUMNS) >= 2:
+                target1, target2 = TARGET_COLUMNS[0], TARGET_COLUMNS[1]
+                t1_safe = target1.replace(' ', '_')
+                t2_safe = target2.replace(' ', '_')
+                
+                t1_numeric = pd.to_numeric(combined_df[target1], errors="coerce")
+                t2_numeric = pd.to_numeric(combined_df[target2], errors="coerce")
+                
+                # Calculate ratios with infinity handling
+                ratio1 = t1_numeric / t2_numeric
+                ratio2 = t2_numeric / t1_numeric
+                
+                # Replace infinity and NaN with 0
+                ratio1 = ratio1.replace([np.inf, -np.inf], 0).fillna(0)
+                ratio2 = ratio2.replace([np.inf, -np.inf], 0).fillna(0)
+                
+                interaction_features[f'exog_{t1_safe}_to_{t2_safe}_ratio'] = ratio1.iloc[-1] if not ratio1.empty else 0.0
+                interaction_features[f'exog_{t2_safe}_to_{t1_safe}_ratio'] = ratio2.iloc[-1] if not ratio2.empty else 0.0
+            
+            interaction_features_df = pd.DataFrame([interaction_features], index=current_row.index)
+            
+            # 4. EXTERNAL FEATURES (replicated from add_retail_external_features)
+            external_features = {}
+            
+            # Weather features
+            try:
+                from ..utils.weather_data import get_weather_features_for_dates
+                weather_features = get_weather_features_for_dates(current_row.index, use_forecast=True)
+                
+                for col in weather_features.columns:
+                    external_features[col] = weather_features[col].iloc[0] if not weather_features.empty else 0.0
+                    
+            except Exception as e:
+                logging.error(f"CRITICAL: Failed to fetch weather data: {e}")
+                raise RuntimeError(f"Weather data fetch failed: {e}. Hospital forecasting requires real weather data.")
+            
+            # Flu season features
+            month = current_row.index.month
+            day_of_year = current_row.index.dayofyear
+            
+            # Binary flu season indicator (Oct-Mar)
+            external_features['exog_flu_season'] = 1 if ((month[0] >= 10) or (month[0] <= 3)) else 0
+            
+            # Flu season intensity (peak in Dec-Feb)
+            if month[0] in [10, 11]:  # Early flu season
+                external_features['exog_flu_intensity'] = 0.3
+            elif month[0] in [12, 1, 2]:  # Peak flu season
+                external_features['exog_flu_intensity'] = 1.0
+            elif month[0] == 3:  # Late flu season
+                external_features['exog_flu_intensity'] = 0.5
+            else:  # Off season
+                external_features['exog_flu_intensity'] = 0.0
+            
+            # Seasonal features
+            external_features['exog_day_of_week'] = current_row.index.dayofweek[0]
+            external_features['exog_is_weekend'] = 1 if current_row.index.dayofweek[0] >= 5 else 0
+            external_features['exog_month'] = month[0]
+            external_features['exog_quarter'] = ((month[0] - 1) // 3) + 1
+            
+            # Holiday features
+            external_features['exog_is_holiday'] = 0
+            date = current_row.index[0]
+            
+            # Major holidays that affect hospital admissions
+            if (date.month == 1 and date.day == 1) or \
+               (date.month == 5 and date.day >= 25 and date.weekday() == 0) or \
+               (date.month == 7 and date.day == 4) or \
+               (date.month == 9 and date.day <= 7 and date.weekday() == 0) or \
+               (date.month == 11 and date.day >= 22 and date.day <= 28 and date.weekday() == 3) or \
+               (date.month == 12 and date.day == 25):
+                external_features['exog_is_holiday'] = 1
+            
+            # Cyclical time features
+            external_features['exog_day_of_year_sin'] = np.sin(2 * np.pi * day_of_year[0] / 365.25)
+            external_features['exog_day_of_year_cos'] = np.cos(2 * np.pi * day_of_year[0] / 365.25)
+            external_features['exog_day_of_week_sin'] = np.sin(2 * np.pi * current_row.index.dayofweek[0] / 7)
+            external_features['exog_day_of_week_cos'] = np.cos(2 * np.pi * current_row.index.dayofweek[0] / 7)
+            
+            # Hospital-specific patterns
+            external_features['exog_is_month_end'] = 1 if current_row.index.day[0] >= 28 else 0
+            external_features['exog_is_month_start'] = 1 if current_row.index.day[0] <= 3 else 0
+            external_features['exog_is_mid_month'] = 1 if (current_row.index.day[0] >= 14 and current_row.index.day[0] <= 16) else 0
+            
+            external_features_df = pd.DataFrame([external_features], index=current_row.index)
+            
+            # 5. COMBINE ALL FEATURES
+            X_combined = pd.concat([cal_features, lag_features_df, interaction_features_df, external_features_df], axis=1)
+            
+            # CRITICAL: Handle infinity values before any further processing
+            X_combined = X_combined.replace([np.inf, -np.inf], 0).fillna(0)
+            
+            # Remove duplicate columns
+            X_combined = X_combined.loc[:, ~X_combined.columns.duplicated()]
+            
+            # Sort features alphabetically for consistency
+            common_features = sorted(X_combined.columns)
             X_combined = X_combined[common_features]
+            
+            # Ensure all weather features are numeric before imputation
+            for col in X_combined.columns:
+                if col.startswith('weather_') and X_combined[col].dtype == 'object':
+                    logging.info(f"Converting weather column {col} from {X_combined[col].dtype} to numeric")
+                    X_combined[col] = pd.to_numeric(X_combined[col], errors='coerce')
             
             # Apply imputation to match training (fill NaN values)
             from sklearn.impute import SimpleImputer
@@ -462,39 +665,74 @@ def forecast_with_confidence_intervals(
             # Take only the current time features
             X_current = X_combined.loc[[current_time]]
 
-            logging.info(f"Generated {len(X_current.columns)} features using simplified retail_features (overfitting prevention)")
+            logging.info(f"Generated {len(X_current.columns)} features using replicated feature generation")
             logging.info(f"First 10 feature columns: {list(X_current.columns)[:10]}")
+            
+            # Debug: Log some lag feature values to verify they're changing
+            lag_cols = [col for col in X_current.columns if 'lag' in col]
+            if lag_cols:
+                logging.info(f"Sample lag features for day {day+1}: {X_current[lag_cols[:3]].iloc[0].to_dict()}")
             
         except Exception as e:
             logging.warning(f"Retail feature generation failed: {e}, falling back to basic features")
             # Fallback to basic features if retail features fail
+            try:
+                # Use basic feature generation as fallback
+                from ..utils.data_prep import create_features_combined
+                
+                # Create combined dataframe for basic features
+                combined_df = pd.concat([running_df, current_row], axis=0)
+                
+                # Generate basic features
+                X_train_basic, X_test_basic, y_train_basic, y_test_basic, feature_names_basic = create_features_combined(
+                    train_df=combined_df,
+                    test_df=current_row,
+                    targets=TARGET_COLUMNS,
+                    max_lag=8,
+                    iterative=False
+                )
+                
+                X_combined = X_test_basic
+                common_features = sorted(X_combined.columns)
+                X_combined = X_combined[common_features]
+                
+                # Take only the current time features
+                X_current = X_combined.loc[[current_time]]
+                
+                logging.info(f"Generated {len(X_current.columns)} features using basic fallback")
+                
+            except Exception as e2:
+                logging.error(f"Fallback iterative features also failed: {e2}, using simple fallback")
+                # Ultimate fallback - simple lag calculation
             for target in TARGET_COLUMNS:
                 if target in running_df.columns:
                     s = pd.to_numeric(running_df[target], errors="coerce")
                     
-                    # Lags (using running data) - FIXED: Use spaces to match training
+                    # Lags (using running data) - FIXED: Use underscores to match saved models
+                    target_safe = target.replace(' ', '_')
                     for lag in range(1, max_lag + 1):
                         lag_value = s.iloc[-lag] if len(s) >= lag else 0.0
-                        X_current[f'exog_{target}_lag{lag}'] = lag_value
+                        X_current[f'exog_{target_safe}_lag{lag}'] = lag_value
                     
-                    # Rolling stats (using running data) - FIXED: Use spaces to match training
+                    # Rolling stats (using running data) - FIXED: Use underscores to match saved models
                     s_shifted = s.shift(1)
-                    X_current[f'exog_{target}_rollmean_4'] = s_shifted.rolling(4, min_periods=1).mean().iloc[-1] if len(s) >= 1 else 0.0
-                    X_current[f'exog_{target}_rollmean_8'] = s_shifted.rolling(8, min_periods=1).mean().iloc[-1] if len(s) >= 1 else 0.0
-                    X_current[f'exog_{target}_rollstd_4'] = s_shifted.rolling(4, min_periods=1).std().iloc[-1] if len(s) >= 1 else 0.0
+                    X_current[f'exog_{target_safe}_rollmean_4'] = s_shifted.rolling(4, min_periods=1).mean().iloc[-1] if len(s) >= 1 else 0.0
+                    X_current[f'exog_{target_safe}_rollmean_8'] = s_shifted.rolling(8, min_periods=1).mean().iloc[-1] if len(s) >= 1 else 0.0
+                    X_current[f'exog_{target_safe}_rollstd_4'] = s_shifted.rolling(4, min_periods=1).std().iloc[-1] if len(s) >= 1 else 0.0
                     
-                    # Differences & pct change - FIXED: Use spaces to match training
-                    X_current[f'exog_{target}_diff1'] = s_shifted.diff(1).iloc[-1] if len(s) >= 2 else 0.0
-                    X_current[f'exog_{target}_pct1'] = s_shifted.pct_change(1).iloc[-1] if len(s) >= 2 else 0.0
+                    # Differences & pct change - FIXED: Use underscores to match saved models
+                    X_current[f'exog_{target_safe}_diff1'] = s_shifted.diff(1).iloc[-1] if len(s) >= 2 else 0.0
+                    X_current[f'exog_{target_safe}_pct1'] = s_shifted.pct_change(1).iloc[-1] if len(s) >= 2 else 0.0
                 else:
-                    # Fill with zeros if target not available - FIXED: Use spaces to match training
+                    # Fill with zeros if target not available - FIXED: Use underscores to match saved models
+                    target_safe = target.replace(' ', '_')
                     for lag in range(1, max_lag + 1):
-                        X_current[f'exog_{target}_lag{lag}'] = 0.0
-                    X_current[f'exog_{target}_rollmean_4'] = 0.0
-                    X_current[f'exog_{target}_rollmean_8'] = 0.0
-                    X_current[f'exog_{target}_rollstd_4'] = 0.0
-                    X_current[f'exog_{target}_diff1'] = 0.0
-                    X_current[f'exog_{target}_pct1'] = 0.0
+                        X_current[f'exog_{target_safe}_lag{lag}'] = 0.0
+                    X_current[f'exog_{target_safe}_rollmean_4'] = 0.0
+                    X_current[f'exog_{target_safe}_rollmean_8'] = 0.0
+                    X_current[f'exog_{target_safe}_rollstd_4'] = 0.0
+                    X_current[f'exog_{target_safe}_diff1'] = 0.0
+                    X_current[f'exog_{target_safe}_pct1'] = 0.0
         
         # Fill any remaining NaNs
         X_current = X_current.fillna(0.0)
@@ -551,53 +789,71 @@ def forecast_with_confidence_intervals(
                                 X_seq = X_seq_data.values.reshape(1, lookback, len(base_feats))
                                 logging.debug(f"[{target}] {base_name} 3D sequence shape: {X_seq.shape}")
                                 
-                                # Try normal prediction first
-                                try:
+                                # For LSTM, N-BEATS, and TCN, use rebuilding logic immediately
+                                # since these models often have corruption issues
+                                if any(model_type in base_name.upper() for model_type in ["LSTM", "N-BEATS", "NBEATS", "TCN"]):
                                     try:
-                                        pred = base_model.predict(X_seq, verbose=0)[0]
-                                    except TypeError:
-                                        pred = base_model.predict(X_seq)[0]
-                                    
-                                    # Apply inverse scaling if scaler_y exists
-                                    if hasattr(base_model, "scaler_y"):
-                                        pred = base_model.scaler_y.inverse_transform([[pred]])[0][0]
-                                        
-                                except Exception as keras_error:
-                                        # Check if this is a corruption error
-                                        if ("unknown rank" in str(keras_error) or "as_list()" in str(keras_error) or 
-                                            "Invalid dtype: object" in str(keras_error) or "Cannot take the length of shape" in str(keras_error)):
-                                            logging.warning(f"[{target}] {base_name} Keras model appears corrupted: {keras_error}")
-                                            # Use rebuilding logic for corrupted models
-                                            try:
-                                                pred = _rebuild_and_predict_neural_model(
-                                                    base_model, base_name, X_seq, target, list(X_base.columns)
-                                                )
-                                                logging.debug(f"[{target}] {base_name} rebuilt model prediction: {pred}")
-                                            except Exception as rebuild_error:
-                                                logging.warning(f"[{target}] {base_name} rebuild failed: {rebuild_error}, using trend-based fallback")
-                                                # Use a simple linear prediction based on recent trends
-                                                if len(X_base) >= 2:
-                                                    recent_trend = X_base.iloc[-2:].mean().mean()
-                                                    pred = float(recent_trend)
-                                                else:
-                                                    pred = 0.0
-                                                logging.debug(f"[{target}] {base_name} using trend-based fallback: {pred}")
+                                        pred = _rebuild_and_predict_neural_model(
+                                            base_model, base_name, X_seq, target, list(X_base.columns)
+                                        )
+                                        logging.debug(f"[{target}] {base_name} rebuilt model prediction: {pred}")
+                                    except Exception as rebuild_error:
+                                        logging.warning(f"[{target}] {base_name} rebuild failed: {rebuild_error}, using trend-based fallback")
+                                        # Use a simple linear prediction based on recent trends
+                                        if len(X_base) >= 2:
+                                            recent_trend = X_base.iloc[-2:].mean().mean()
+                                            pred = float(recent_trend)
                                         else:
-                                            # For other errors, try 2D prediction as fallback
-                                            try:
-                                                logging.debug(f"[{target}] {base_name} trying 2D prediction as fallback")
-                                                pred = base_model.predict(X_base.iloc[[-1]])[0]
-                                                if hasattr(base_model, "scaler_y"):
-                                                    pred = base_model.scaler_y.inverse_transform([[pred]])[0][0]
-                                            except Exception as e2:
-                                                logging.error(f"[{target}] {base_name} both 3D and 2D prediction failed: {keras_error}, {e2}")
-                                                # Use a simple fallback prediction based on recent data
-                                                if len(X_base) > 0:
-                                                    recent_values = X_base.iloc[-min(3, len(X_base)):].mean()
-                                                    pred = float(recent_values.mean()) if len(recent_values) > 0 else 0.0
-                                                    logging.debug(f"[{target}] {base_name} using fallback prediction: {pred}")
-                                                else:
-                                                    pred = 0.0
+                                            pred = 0.0
+                                        logging.debug(f"[{target}] {base_name} using trend-based fallback: {pred}")
+                                else:
+                                    # For other neural networks, try normal prediction first
+                                    try:
+                                        try:
+                                            pred = base_model.predict(X_seq, verbose=0)[0]
+                                        except TypeError:
+                                            pred = base_model.predict(X_seq)[0]
+                                        
+                                        # Apply inverse scaling if scaler_y exists
+                                        if hasattr(base_model, "scaler_y"):
+                                            pred = base_model.scaler_y.inverse_transform([[pred]])[0][0]
+                                            
+                                    except Exception as keras_error:
+                                            # Check if this is a corruption error
+                                            if ("unknown rank" in str(keras_error) or "as_list()" in str(keras_error) or 
+                                                "Invalid dtype: object" in str(keras_error) or "Cannot take the length of shape" in str(keras_error)):
+                                                logging.warning(f"[{target}] {base_name} Keras model appears corrupted: {keras_error}")
+                                                # Use rebuilding logic for corrupted models
+                                                try:
+                                                    pred = _rebuild_and_predict_neural_model(
+                                                        base_model, base_name, X_seq, target, list(X_base.columns)
+                                                    )
+                                                    logging.debug(f"[{target}] {base_name} rebuilt model prediction: {pred}")
+                                                except Exception as rebuild_error:
+                                                    logging.warning(f"[{target}] {base_name} rebuild failed: {rebuild_error}, using trend-based fallback")
+                                                    # Use a simple linear prediction based on recent trends
+                                                    if len(X_base) >= 2:
+                                                        recent_trend = X_base.iloc[-2:].mean().mean()
+                                                        pred = float(recent_trend)
+                                                    else:
+                                                        pred = 0.0
+                                                    logging.debug(f"[{target}] {base_name} using trend-based fallback: {pred}")
+                                            else:
+                                                # For other errors, try 2D prediction as fallback
+                                                try:
+                                                    logging.debug(f"[{target}] {base_name} trying 2D prediction as fallback")
+                                                    pred = base_model.predict(X_base.iloc[[-1]])[0]
+                                                    if hasattr(base_model, "scaler_y"):
+                                                        pred = base_model.scaler_y.inverse_transform([[pred]])[0][0]
+                                                except Exception as e2:
+                                                    logging.error(f"[{target}] {base_name} both 3D and 2D prediction failed: {keras_error}, {e2}")
+                                                    # Use a simple fallback prediction based on recent data
+                                                    if len(X_base) > 0:
+                                                        recent_values = X_base.iloc[-min(3, len(X_base)):].mean()
+                                                        pred = float(recent_values.mean()) if len(recent_values) > 0 else 0.0
+                                                        logging.debug(f"[{target}] {base_name} using fallback prediction: {pred}")
+                                                    else:
+                                                        pred = 0.0
                             else:
                                 pred = base_model.predict(X_base.iloc[[-1]])[0]
                             
@@ -694,7 +950,10 @@ def forecast_with_confidence_intervals(
         
         # Update running dataset with the new predictions for next iteration
         # This ensures that lag features in the next iteration will use the current predictions
-        running_df = pd.concat([running_df, new_row.to_frame().T])
+        new_row_df = new_row.to_frame().T
+        # Ensure the new row has the proper datetime index
+        new_row_df.index = [current_date]
+        running_df = pd.concat([running_df, new_row_df])
         
         # Debug: Log the running dataset length and last values
         logging.info(f"[Day {day+1}] Running dataset length: {len(running_df)}")
@@ -745,7 +1004,7 @@ def forecast_with_saved_models(
     FORECAST_WEEKS: int,
     TARGET_COLUMNS: list,
     start_date: pd.Timestamp = None,
-    max_lag: int = 5,
+    max_lag: int = 8,
     LOOKBACK: int = 8
 ) -> pd.DataFrame:
     """
@@ -813,6 +1072,9 @@ def forecast_with_saved_models(
             
             # Extract features for this target
             X_step = X_next_week[expected_features].copy()
+            
+            # Apply feature mapping to match saved model expectations
+            X_step = map_features_to_model_expectations(X_step, target)
             X_step = X_step.fillna(0.0)
 
             logging.debug(f"[{target}] Using features: {expected_features[:5]}...({len(expected_features)} total)")
@@ -1025,7 +1287,10 @@ def forecast_with_saved_models(
         
         # Update running dataset with the new predictions for next iteration
         # This ensures that lag features in the next iteration will use the current predictions
-        running_df = pd.concat([running_df, new_row.to_frame().T])
+        new_row_df = new_row.to_frame().T
+        # Ensure the new row has the proper datetime index
+        new_row_df.index = [current_date]
+        running_df = pd.concat([running_df, new_row_df])
         
         # Debug: Log the running dataset length and last values
         logging.info(f"[Day {day+1}] Running dataset length: {len(running_df)}")

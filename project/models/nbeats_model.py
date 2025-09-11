@@ -10,6 +10,17 @@ from tensorflow.keras.layers import (
     BatchNormalization, Dropout, ReLU
 )
 import logging
+import os
+
+# Force CPU usage to avoid MPS GPU issues
+os.environ['CUDA_VISIBLE_DEVICES'] = '-1'
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
+os.environ['TF_DISABLE_MKL'] = '1'
+
+# Explicitly disable GPU in TensorFlow
+import tensorflow as tf
+tf.config.set_visible_devices([], 'GPU')
 
 from ..config import LOOKBACK, LSTM_BATCH, LSTM_EPOCHS
 

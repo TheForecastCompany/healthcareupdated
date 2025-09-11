@@ -1,5 +1,10 @@
 from __future__ import annotations
 import os
+
+# Force CPU usage to avoid MPS GPU issues - MUST be set before any TensorFlow imports
+os.environ['CUDA_VISIBLE_DEVICES'] = '-1'
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+
 import joblib
 import logging
 import numpy as np

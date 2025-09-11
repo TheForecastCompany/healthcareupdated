@@ -1,5 +1,10 @@
 from __future__ import annotations
 import os
+
+# Force CPU usage to avoid MPS GPU issues - MUST be set before any TensorFlow imports
+os.environ['CUDA_VISIBLE_DEVICES'] = '-1'
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+
 import warnings
 import random
 import numpy as np
@@ -20,7 +25,7 @@ DATE_COLUMN: str = os.getenv("DATE_COLUMN", "Date")
 TARGET_COLUMNS: list[str] = [
     c.strip() for c in os.getenv(
         "TARGET_COLUMNS",
-        "Total LBBS,Total Admissions,Total Encounters, Total Discharges, Total ED Boarders"
+        "Total LBBS,Total Admissions"
     ).split(",") if c.strip()  # Filter out empty strings
 ]
 

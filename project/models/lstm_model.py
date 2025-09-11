@@ -6,6 +6,17 @@ from sklearn.impute import SimpleImputer
 from tensorflow.keras.models import Sequential
 from tensorflow.keras.layers import LSTM, Dense, Input
 import logging
+import os
+
+# Force CPU usage to avoid MPS GPU issues
+os.environ['CUDA_VISIBLE_DEVICES'] = '-1'
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
+os.environ['TF_DISABLE_MKL'] = '1'
+
+# Explicitly disable GPU in TensorFlow
+import tensorflow as tf
+tf.config.set_visible_devices([], 'GPU')
 
 from ..config import LOOKBACK, LSTM_BATCH, LSTM_EPOCHS
 
@@ -179,3 +190,51 @@ def run_lstm(
 
 
     return model, preds, metadata
+
+
+class LSTMWrapper:
+    """Wrapper class for LSTM model with custom predict method."""
+    
+    def __init__(self, model, scaler_X=None, scaler_y=None):
+        self.model = model
+        self.scaler_X = scaler_X
+        self.scaler_y = scaler_y
+    
+    def predict(self, X):
+        """Make predictions with the LSTM model."""
+        if self.model is None:
+            raise ValueError("Model must be fitted before making predictions")
+        
+        # Convert to numpy array if needed
+        if hasattr(X, 'values'):
+            X = X.values
+        
+        # Ensure X is 3D for LSTM
+        if len(X.shape) == 2:
+            X = X.reshape(1, X.shape[0], X.shape[1])
+        elif len(X.shape) == 1:
+            X = X.reshape(1, 1, X.shape[0])
+        
+        # Scale the input if scaler exists
+        if self.scaler_X is not None:
+            X_reshaped = X.reshape(-1, X.shape[-1])
+            X_scaled = self.scaler_X.transform(X_reshaped)
+            X_scaled = X_scaled.reshape(X.shape)
+        else:
+            X_scaled = X
+        
+        # Make predictions
+        try:
+            preds_scaled = self.model.predict(X_scaled, verbose=0)
+        except Exception as e:
+            # Fallback to 2D prediction
+            X_2d = X_scaled.reshape(X_scaled.shape[0], -1)
+            preds_scaled = self.model.predict(X_2d, verbose=0)
+        
+        # Inverse scale if scaler exists
+        if self.scaler_y is not None:
+            preds = self.scaler_y.inverse_transform(preds_scaled)
+        else:
+            preds = preds_scaled
+        
+        return preds.flatten()

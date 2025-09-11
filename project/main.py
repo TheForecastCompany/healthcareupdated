@@ -1,10 +1,21 @@
 from __future__ import annotations
 import os
+
+# Force CPU usage to avoid MPS GPU issues - MUST be set before any TensorFlow imports
+os.environ['CUDA_VISIBLE_DEVICES'] = '-1'
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
+os.environ['TF_DISABLE_MKL'] = '1'
+
 import pandas as pd
 import numpy as np
 from sklearn.impute import SimpleImputer
 import logging
 from tensorflow.keras.models import Model as KerasModel
+
+# Explicitly disable GPU in TensorFlow
+import tensorflow as tf
+tf.config.set_visible_devices([], 'GPU')
 
 from .config import (
     CSV_PATH, FREQ, TARGET_COLUMNS, METRIC, N_SPLITS,
@@ -99,7 +110,7 @@ def _train_for_target(
                 train_df=df_numeric,
                 test_df=df_numeric.iloc[[-1]],
                 targets=TARGET_COLUMNS,  # Use all targets to ensure consistent features
-                max_lag=5,
+                max_lag=8,
                 iterative=False
             )
         except Exception as e:
@@ -109,9 +120,15 @@ def _train_for_target(
                 train_df=df_numeric,
                 test_df=df_numeric.iloc[[-1]],
                 targets=TARGET_COLUMNS,  # Use all targets to ensure consistent features
-                max_lag=5,
+                max_lag=8,
                 iterative=False
             )
+        # CRITICAL: Remove duplicate columns before reindexing
+        X_full = X_full.loc[:, ~X_full.columns.duplicated()]
+        
+        # Remove duplicates from feature_names as well
+        feature_names = list(dict.fromkeys(feature_names))  # Preserves order while removing duplicates
+        
         X_full = X_full.reindex(columns=feature_names, fill_value=np.nan)
         X_full = X_full.reindex(df_numeric.index)
         y_full = y_full[target].reindex(X_full.index)
@@ -544,7 +561,7 @@ def main():
             logging.warning(f"Retail features failed for main training, falling back to basic features: {e}")
             # Fallback to basic features
             X_train, X_test, y_train, y_test, feature_names = create_features_combined(
-                train_df, test_df, targets=TARGET_COLUMNS, max_lag=5, iterative=False
+                train_df, test_df, targets=TARGET_COLUMNS, max_lag=8, iterative=False
             )
         logging.debug(f"Feature matrices: X_train={X_train.shape}, X_test={X_test.shape}")
         logging.debug(f"All features: {feature_names}")
@@ -683,7 +700,7 @@ def main():
                 X_next=X_next,
                 FORECAST_WEEKS=FORECAST_WEEKS,
                 TARGET_COLUMNS=TARGET_COLUMNS,
-                max_lag=5,
+                max_lag=8,
                 LOOKBACK=LOOKBACK,
                 confidence_level=0.95
             )

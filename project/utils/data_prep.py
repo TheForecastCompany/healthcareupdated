@@ -95,7 +95,7 @@ def _calendar_features(index: pd.DatetimeIndex, freq: str = FREQ) -> pd.DataFram
     out['exog_year'] = index.year
     return out
 
-def _build_target_lag_roll(df: pd.DataFrame, targets: List[str], max_lag: int = 5) -> pd.DataFrame:
+def _build_target_lag_roll(df: pd.DataFrame, targets: List[str], max_lag: int = 8) -> pd.DataFrame:
     """Compute lag and rolling features for targets using strictly past values, safely handling initial NaNs."""
     feats = pd.DataFrame(index=df.index)
 
@@ -103,21 +103,22 @@ def _build_target_lag_roll(df: pd.DataFrame, targets: List[str], max_lag: int = 
         if t not in df.columns:
             continue
         s = pd.to_numeric(df[t], errors="coerce")
+        t_safe = t.replace(' ', '_')  # Use underscores to match saved models
 
-        # Lags
+        # Lags - generate up to lag8 to match saved models
         for lag in range(1, max_lag + 1):
-            feats[f'exog_{t}_lag{lag}'] = s.shift(lag)
+            feats[f'exog_{t_safe}_lag{lag}'] = s.shift(lag)
 
         s_shifted = s.shift(1)
 
         # Rolling stats
-        feats[f'exog_{t}_rollmean_4'] = s_shifted.rolling(4, min_periods=1).mean()
-        feats[f'exog_{t}_rollmean_8'] = s_shifted.rolling(8, min_periods=1).mean()
-        feats[f'exog_{t}_rollstd_4'] = s_shifted.rolling(4, min_periods=1).std()
+        feats[f'exog_{t_safe}_rollmean_4'] = s_shifted.rolling(4, min_periods=1).mean()
+        feats[f'exog_{t_safe}_rollmean_8'] = s_shifted.rolling(8, min_periods=1).mean()
+        feats[f'exog_{t_safe}_rollstd_4'] = s_shifted.rolling(4, min_periods=1).std()
 
         # Differences & pct change
-        feats[f'exog_{t}_diff1'] = s_shifted.diff(1)
-        feats[f'exog_{t}_pct1'] = s_shifted.pct_change(1)
+        feats[f'exog_{t_safe}_diff1'] = s_shifted.diff(1)
+        feats[f'exog_{t_safe}_pct1'] = s_shifted.pct_change(1)
 
     # Impute any remaining NaNs and handle infinity values (safe for iterative prediction)
     # Replace infinity values with NaN first
@@ -136,7 +137,7 @@ def create_features_combined(
     test_df: pd.DataFrame,
     *,
     targets: List[str] = TARGET_COLUMNS,
-    max_lag: int = 5,
+    max_lag: int = 8,
     iterative: bool = False,
     model=None
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, List[str]]:
