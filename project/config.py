@@ -25,7 +25,7 @@ DATE_COLUMN: str = os.getenv("DATE_COLUMN", "Date")
 TARGET_COLUMNS: list[str] = [
     c.strip() for c in os.getenv(
         "TARGET_COLUMNS",
-        "Total LBBS,Total Admissions"
+        "Total Encounters, Total Discharges, Total Admissions, Total Inpatient Admissions, Total OBV, Total LBBS, Pct LBBS, Pct LWTC, Med Boarding Minutes, Total ED Boarders, Med LOS (D/C), Med LOS (ADM), Med LOS (OBV), Med LOS- ALL"
     ).split(",") if c.strip()  # Filter out empty strings
 ]
 

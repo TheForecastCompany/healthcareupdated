@@ -514,12 +514,39 @@ def main():
         # Clean numeric columns by removing commas and converting to numeric
         numeric_columns = ['Total Encounters', 'Total Discharges', 'Total Admissions', 
                           'Total Inpatient Admissions', 'Total OBV', 'Total LBBS', 
-                          'Total Other Dispos', 'Med Boarding Minutes', 'Total ED Boarders']
+                          'Total Other Dispos', 'Med Boarding Minutes', 'Total ED Boarders',
+                          'Med LOS (D/C)', 'Med LOS (ADM)', 'Med LOS (OBV)', 'Med LOS- ALL',
+                          'Med Arrival To Rm', 'Avg Arrival To Rm', 'Med Arrival to Provider',
+                          'Avg Arrival To Vitals', 'Avg Arrival To Triage Complete',
+                          'Med Rm To Provider', 'Med Dispo to Depart (D/C)', 'Med Dispo to Bed Req',
+                          'Med Dispo to Bed Assigned', 'Med Bed Assign to Depart', 'Med Arrival To DTA',
+                          'Med Dispo to Depart (ADM)', 'Total Dispo to Exit Min above 90 (ADM)']
         
         for col in numeric_columns:
             if col in df.columns:
                 df[col] = df[col].astype(str).str.replace(',', '').str.replace('"', '')
                 df[col] = pd.to_numeric(df[col], errors='coerce')
+        
+        # Clean percentage columns by removing % symbol and converting to numeric
+        percentage_columns = ['Pct LBBS', 'Pct LWTC', '% ED Arrivals Boarding Time > EDBA',
+                             '% ED Arrivals ED LOS (DC) > EDBA', '% ED Arrivals ED LOS (ADM) > EDBA',
+                             '% Boarders > 90 Minutes']
+        
+        for col in percentage_columns:
+            if col in df.columns:
+                # Remove % symbol and convert to numeric, then divide by 100 to get decimal
+                df[col] = df[col].astype(str).str.replace('%', '').str.replace(',', '')
+                df[col] = pd.to_numeric(df[col], errors='coerce') / 100.0
+                logging.debug(f"Converted {col} from percentage to decimal: {df[col].head(3).tolist()}")
+        
+        # Clean any remaining data corruption (very long concatenated strings)
+        for col in df.columns:
+            if df[col].dtype == 'object':
+                # Check for very long strings that might be data corruption
+                long_string_mask = df[col].astype(str).str.len() > 100
+                if long_string_mask.any():
+                    logging.warning(f"Found {long_string_mask.sum()} corrupted values in {col}, replacing with NaN")
+                    df.loc[long_string_mask, col] = np.nan
         
         # Sort by date
         df = df.sort_index()
