@@ -147,10 +147,12 @@ def run_lstm(
         
         logging.debug(f"[{target}] LSTM input shape validated: {Xs_train.shape}")
         
-        units = min(128, max(16, Xs_train.shape[0] // 2))
+        units = min(192, max(48, Xs_train.shape[0] // 3))
         model = Sequential([
-            LSTM(units, activation='tanh', input_shape=(Xs_train.shape[1], Xs_train.shape[2])),
+            LSTM(units, activation='tanh', input_shape=(Xs_train.shape[1], Xs_train.shape[2]), return_sequences=True),
+            LSTM(units // 2, activation='tanh', return_sequences=False),
             Dense(units // 2, activation='relu'),
+            Dense(units // 4, activation='relu'),
             Dense(1)
         ])
         model.compile(optimizer='adam', loss='mse')

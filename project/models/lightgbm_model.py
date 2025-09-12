@@ -76,13 +76,15 @@ def run_lightgbm(
 
         # --- Hyperparameter grid ---
         params = {
-            "num_leaves": [31],
-            "learning_rate": [0.05],
-            "n_estimators": [200, 300],
-            "subsample": [0.8],
-            "colsample_bytree": [0.8],
-            "reg_lambda": [1.0, 5.0],
-            "min_child_samples": [20, 50]
+            "num_leaves": [15, 31],
+            "learning_rate": [0.1, 0.15],
+            "n_estimators": [50, 100, 150],
+            "subsample": [0.8, 0.9],
+            "colsample_bytree": [0.8, 0.9],
+            "reg_lambda": [0.5],
+            "reg_alpha": [0.0],
+            "min_child_samples": [10],
+            "max_depth": [3, 5]
         }
 
 

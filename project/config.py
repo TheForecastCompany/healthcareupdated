@@ -33,11 +33,11 @@ TARGET_COLUMNS: list[str] = [
 EXOG_COLUMNS: list[str] = []
 
 CSV_PATH: str = os.getenv("CSV_PATH", "Scott Admission Data.csv")
-N_SPLITS: int = int(os.getenv("N_SPLITS", 5))
-LSTM_EPOCHS: int = int(os.getenv("LSTM_EPOCHS", 25))
-LSTM_BATCH: int = int(os.getenv("LSTM_BATCH", 16))
-LOOKBACK: int = int(os.getenv("LOOKBACK", 8))
-FEATURE_COUNT: int = 112  # Expected number of features from log
+N_SPLITS: int = int(os.getenv("N_SPLITS", 8))
+LSTM_EPOCHS: int = int(os.getenv("LSTM_EPOCHS", 60))
+LSTM_BATCH: int = int(os.getenv("LSTM_BATCH", 8))
+LOOKBACK: int = int(os.getenv("LOOKBACK", 12))
+FEATURE_COUNT: int = 100  # Expected number of features from reduced feature set
 
 # Directory for saving per-target models
 MODEL_DIR: str = os.getenv("MODEL_DIR", "models/")

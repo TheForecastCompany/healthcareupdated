@@ -56,11 +56,11 @@ class NBeatsModel:
     def __init__(self, 
                  lookback=LOOKBACK,
                  forecast_horizon=1,
-                 num_blocks=2,
-                 units=256,
-                 thetas_dim=4,
-                 num_hidden_layers=2,
-                 dropout_rate=0.2):
+                 num_blocks=20,
+                 units=2048,
+                 thetas_dim=32,
+                 num_hidden_layers=12,
+                 dropout_rate=0.3):
         self.lookback = lookback
         self.forecast_horizon = forecast_horizon
         self.num_blocks = num_blocks
@@ -136,7 +136,7 @@ class NBeatsModel:
         
         model = Model(inputs=inputs, outputs=outputs)
         model.compile(
-            optimizer=tf.keras.optimizers.Adam(learning_rate=0.0007),
+            optimizer=tf.keras.optimizers.Adam(learning_rate=0.003, beta_1=0.9, beta_2=0.999),
             loss='mse',
             metrics=['mae']
         )
@@ -169,11 +169,19 @@ class NBeatsModel:
             logging.error(f"Failed to build N-BEATS model: {e}")
             raise ValueError(f"Invalid input shape for N-BEATS: {X_scaled.shape}")
         
-        # Add early stopping
+        # Add early stopping and learning rate scheduling
         early_stopping = tf.keras.callbacks.EarlyStopping(
             monitor='val_loss',
-            patience=10,
-            restore_best_weights=True
+            patience=20,
+            restore_best_weights=True,
+            min_delta=0.001
+        )
+        
+        lr_scheduler = tf.keras.callbacks.ReduceLROnPlateau(
+            monitor='val_loss',
+            factor=0.5,
+            patience=8,
+            min_lr=0.0003
         )
         
         # Train the model
@@ -182,7 +190,7 @@ class NBeatsModel:
             epochs=LSTM_EPOCHS,
             batch_size=LSTM_BATCH,
             validation_split=0.2,
-            callbacks=[early_stopping],
+            callbacks=[early_stopping, lr_scheduler],
             verbose=0
         )
         

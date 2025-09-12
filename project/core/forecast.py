@@ -809,51 +809,50 @@ def forecast_with_confidence_intervals(
                                 else:
                                     # For other neural networks, try normal prediction first
                                     try:
-                                        try:
-                                            pred = base_model.predict(X_seq, verbose=0)[0]
-                                        except TypeError:
-                                            pred = base_model.predict(X_seq)[0]
-                                        
+                                        pred = base_model.predict(X_seq, verbose=0)[0]
+                                    except TypeError:
+                                        pred = base_model.predict(X_seq)[0]
+                                    
                                         # Apply inverse scaling if scaler_y exists
                                         if hasattr(base_model, "scaler_y"):
                                             pred = base_model.scaler_y.inverse_transform([[pred]])[0][0]
-                                            
+                                        
                                     except Exception as keras_error:
-                                            # Check if this is a corruption error
-                                            if ("unknown rank" in str(keras_error) or "as_list()" in str(keras_error) or 
-                                                "Invalid dtype: object" in str(keras_error) or "Cannot take the length of shape" in str(keras_error)):
-                                                logging.warning(f"[{target}] {base_name} Keras model appears corrupted: {keras_error}")
-                                                # Use rebuilding logic for corrupted models
-                                                try:
-                                                    pred = _rebuild_and_predict_neural_model(
-                                                        base_model, base_name, X_seq, target, list(X_base.columns)
-                                                    )
-                                                    logging.debug(f"[{target}] {base_name} rebuilt model prediction: {pred}")
-                                                except Exception as rebuild_error:
-                                                    logging.warning(f"[{target}] {base_name} rebuild failed: {rebuild_error}, using trend-based fallback")
-                                                    # Use a simple linear prediction based on recent trends
-                                                    if len(X_base) >= 2:
-                                                        recent_trend = X_base.iloc[-2:].mean().mean()
-                                                        pred = float(recent_trend)
-                                                    else:
-                                                        pred = 0.0
-                                                    logging.debug(f"[{target}] {base_name} using trend-based fallback: {pred}")
-                                            else:
-                                                # For other errors, try 2D prediction as fallback
-                                                try:
-                                                    logging.debug(f"[{target}] {base_name} trying 2D prediction as fallback")
-                                                    pred = base_model.predict(X_base.iloc[[-1]])[0]
-                                                    if hasattr(base_model, "scaler_y"):
-                                                        pred = base_model.scaler_y.inverse_transform([[pred]])[0][0]
-                                                except Exception as e2:
-                                                    logging.error(f"[{target}] {base_name} both 3D and 2D prediction failed: {keras_error}, {e2}")
-                                                    # Use a simple fallback prediction based on recent data
-                                                    if len(X_base) > 0:
-                                                        recent_values = X_base.iloc[-min(3, len(X_base)):].mean()
-                                                        pred = float(recent_values.mean()) if len(recent_values) > 0 else 0.0
-                                                        logging.debug(f"[{target}] {base_name} using fallback prediction: {pred}")
-                                                    else:
-                                                        pred = 0.0
+                                        # Check if this is a corruption error
+                                        if ("unknown rank" in str(keras_error) or "as_list()" in str(keras_error) or 
+                                            "Invalid dtype: object" in str(keras_error) or "Cannot take the length of shape" in str(keras_error)):
+                                            logging.warning(f"[{target}] {base_name} Keras model appears corrupted: {keras_error}")
+                                            # Use rebuilding logic for corrupted models
+                                            try:
+                                                pred = _rebuild_and_predict_neural_model(
+                                                    base_model, base_name, X_seq, target, list(X_base.columns)
+                                                )
+                                                logging.debug(f"[{target}] {base_name} rebuilt model prediction: {pred}")
+                                            except Exception as rebuild_error:
+                                                logging.warning(f"[{target}] {base_name} rebuild failed: {rebuild_error}, using trend-based fallback")
+                                                # Use a simple linear prediction based on recent trends
+                                                if len(X_base) >= 2:
+                                                    recent_trend = X_base.iloc[-2:].mean().mean()
+                                                    pred = float(recent_trend)
+                                                else:
+                                                    pred = 0.0
+                                                logging.debug(f"[{target}] {base_name} using trend-based fallback: {pred}")
+                                        else:
+                                            # For other errors, try 2D prediction as fallback
+                                            try:
+                                                logging.debug(f"[{target}] {base_name} trying 2D prediction as fallback")
+                                                pred = base_model.predict(X_base.iloc[[-1]])[0]
+                                                if hasattr(base_model, "scaler_y"):
+                                                    pred = base_model.scaler_y.inverse_transform([[pred]])[0][0]
+                                            except Exception as e2:
+                                                logging.error(f"[{target}] {base_name} both 3D and 2D prediction failed: {keras_error}, {e2}")
+                                                # Use a simple fallback prediction based on recent data
+                                                if len(X_base) > 0:
+                                                    recent_values = X_base.iloc[-min(3, len(X_base)):].mean()
+                                                    pred = float(recent_values.mean()) if len(recent_values) > 0 else 0.0
+                                                    logging.debug(f"[{target}] {base_name} using fallback prediction: {pred}")
+                                                else:
+                                                    pred = 0.0
                             else:
                                 pred = base_model.predict(X_base.iloc[[-1]])[0]
                             
@@ -1257,46 +1256,14 @@ def forecast_with_saved_models(
                     week_forecast[target] = df[target].iloc[-1] if len(df) > 0 else 0.0
 
         # -------------------------
-        # Update prediction history and running dataset for next iteration
-        # -------------------------
-        logging.error(f"[Day {day+1}] REACHED PREDICTION HISTORY UPDATE SECTION")
-        logging.info(f"[Day {day+1}] week_forecast before updating history: {week_forecast}")
-        for target in TARGET_COLUMNS:
-            if target in week_forecast:
-                prediction_history[target].append(week_forecast[target])
-                logging.info(f"[Day {day+1}] Added prediction for {target}: {week_forecast[target]}")
-            else:
-                logging.warning(f"[Day {day+1}] No prediction found for {target} in week_forecast: {week_forecast}")
-        logging.info(f"[Day {day+1}] prediction_history after update: {prediction_history}")
-        
-        # -------------------------
         # Append forecast & update df
         # -------------------------
         week_forecast["date"] = current_date
         all_forecasts.append(week_forecast)
         
-        # Add bounds to their respective lists
-        week_lower["date"] = current_date
-        week_upper["date"] = current_date
-        all_lower_bounds.append(week_lower)
-        all_upper_bounds.append(week_upper)
-
         # IMPORTANT: Update df with forecasted values for next iteration
         new_row = pd.Series(week_forecast, name=current_date)[TARGET_COLUMNS]
         df = pd.concat([df, new_row.to_frame().T])
-        
-        # Update running dataset with the new predictions for next iteration
-        # This ensures that lag features in the next iteration will use the current predictions
-        new_row_df = new_row.to_frame().T
-        # Ensure the new row has the proper datetime index
-        new_row_df.index = [current_date]
-        running_df = pd.concat([running_df, new_row_df])
-        
-        # Debug: Log the running dataset length and last values
-        logging.info(f"[Day {day+1}] Running dataset length: {len(running_df)}")
-        for target in TARGET_COLUMNS:
-            if target in running_df.columns:
-                logging.info(f"[Day {day+1}] Running dataset last {target}: {running_df[target].iloc[-1]}")
         
         # Increment to next week
         current_date += pd.Timedelta(weeks=1)

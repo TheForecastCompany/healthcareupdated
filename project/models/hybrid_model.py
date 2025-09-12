@@ -144,8 +144,8 @@ def run_hybrid_model(
                 X=exog_train if exog_train is not None else None,
                 seasonal=m>1 and len(y_train_na) >= 2*m,
                 m=m if m>1 else 1,
-                max_p=2, max_q=2, max_d=1,
-                max_P=1, max_Q=1, max_D=1,
+                max_p=3, max_q=3, max_d=2,
+                max_P=2, max_Q=2, max_D=1,
                 suppress_warnings=True,
                 stepwise=True,
                 error_action="ignore",
@@ -195,13 +195,14 @@ def run_hybrid_model(
                     random_state=42, n_jobs=-1, verbosity=0
                 )
                 param_grid = {
-                    "n_estimators": [200, 500, 1000],
-                    "max_depth": [3, 5, 7],
-                    "learning_rate": [0.01, 0.05, 0.1],
-                    "subsample": [0.7, 0.9, 1.0],
-                    "colsample_bytree": [0.7, 0.9, 1.0],
-                    "reg_lambda": [0, 1, 5],
-                    "reg_alpha": [0, 0.1, 1],
+                    "n_estimators": [50, 100, 150],
+                    "max_depth": [3, 4],
+                    "learning_rate": [0.1, 0.15],
+                    "subsample": [0.8, 0.9],
+                    "colsample_bytree": [0.8, 0.9],
+                    "reg_lambda": [1],
+                    "reg_alpha": [0.0],
+                    "min_child_weight": [1],
                 }
 
             elif model_key == "lgbm":
@@ -209,15 +210,15 @@ def run_hybrid_model(
                     random_state=42, n_jobs=-1
                 )
                 param_grid = {
-                    "n_estimators": [200, 500, 1000],
-                    "learning_rate": [0.01, 0.05, 0.1],
-                    "num_leaves": [31, 63, 127],
-                    "max_depth": [-1, 5, 10],
-                    "min_child_samples": [20, 50, 100],
-                    "subsample": [0.7, 0.9, 1.0],
-                    "colsample_bytree": [0.7, 0.9, 1.0],
-                    "reg_alpha": [0, 0.5, 1.0],
-                    "reg_lambda": [0, 1, 5],
+                    "n_estimators": [50, 100, 150],
+                    "learning_rate": [0.1, 0.15],
+                    "num_leaves": [15, 31],
+                    "max_depth": [3, 5],
+                    "min_child_samples": [10],
+                    "subsample": [0.8, 0.9],
+                    "colsample_bytree": [0.8, 0.9],
+                    "reg_alpha": [0.0],
+                    "reg_lambda": [0.5],
                 }
 
             else:  # hgb
@@ -225,12 +226,12 @@ def run_hybrid_model(
                     early_stopping=True, random_state=42
                 )
                 param_grid = {
-                    "max_iter": [200, 500, 1000],
-                    "learning_rate": [0.01, 0.05, 0.1],
-                    "max_depth": [3, 5, None],
-                    "min_samples_leaf": [10, 30, 100],
-                    "l2_regularization": [0, 1, 10],
-                    "max_bins": [127, 255],
+                    "max_iter": [50, 100, 150],
+                    "learning_rate": [0.1, 0.15],
+                    "max_depth": [3, 5],
+                    "min_samples_leaf": [5],
+                    "l2_regularization": [0],
+                    "max_bins": [128],
                 }
 
             ml_model.fit(X_train_clean.loc[residuals_clipped.index], residuals_clipped)

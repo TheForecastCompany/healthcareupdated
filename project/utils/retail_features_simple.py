@@ -44,19 +44,15 @@ def add_retail_lag_features(df: pd.DataFrame, targets: List[str], max_lag: int =
         s = pd.to_numeric(df[target], errors="coerce")
         target_safe = target.replace(' ', '_')
         
-        # Essential lags - use max_lag=5 to match training
-        for lag in range(1, min(max_lag + 1, len(s))):
+        # Essential lags - reduce from 8 to 4 lags to prevent overfitting
+        for lag in range(1, min(5, len(s))):  # Only 1,2,3,4 lags
             feats_dict[f'exog_{target_safe}_lag{lag}'] = s.shift(lag)
         
         s_shifted = s.shift(1)
         
-        # Essential rolling features - include rollstd_4 that models expect
-        for window in [4, 8]:  # Only 2 rolling windows
-            if len(s_shifted) >= window:
-                feats_dict[f'exog_{target_safe}_rollmean_{window}'] = s_shifted.rolling(window, min_periods=1).mean()
-        
-        # Add rollstd_4 that LightGBM models expect
+        # Essential rolling features - only 4-day window to prevent overfitting
         if len(s_shifted) >= 4:
+            feats_dict[f'exog_{target_safe}_rollmean_4'] = s_shifted.rolling(4, min_periods=1).mean()
             feats_dict[f'exog_{target_safe}_rollstd_4'] = s_shifted.rolling(4, min_periods=1).std()
         
         # Differences and percentage changes
@@ -70,46 +66,21 @@ def add_retail_lag_features(df: pd.DataFrame, targets: List[str], max_lag: int =
         feats_dict[f'exog_{target_safe}_diff1'] = diff_values
         feats_dict[f'exog_{target_safe}_pct1'] = pct_values
         
-        # VOLATILITY FEATURES - measure of variability
-        # 7-day rolling volatility (standard deviation)
+        # VOLATILITY FEATURES - only 7-day to prevent overfitting
         if len(s_shifted) >= 7:
             vol_7d = s_shifted.rolling(7, min_periods=1).std()
             feats_dict[f'exog_{target_safe}_volatility_7d'] = vol_7d.replace([np.inf, -np.inf], 0).fillna(0)
         else:
             feats_dict[f'exog_{target_safe}_volatility_7d'] = 0.0
-            
-        # 30-day rolling volatility
-        if len(s_shifted) >= 30:
-            vol_30d = s_shifted.rolling(30, min_periods=1).std()
-            feats_dict[f'exog_{target_safe}_volatility_30d'] = vol_30d.replace([np.inf, -np.inf], 0).fillna(0)
-        else:
-            feats_dict[f'exog_{target_safe}_volatility_30d'] = 0.0
         
-        # MOMENTUM FEATURES - trend direction and strength
-        # 3-day momentum (current vs 3 days ago)
-        if len(s_shifted) >= 3:
-            momentum_3d = s_shifted - s_shifted.shift(3)
-            feats_dict[f'exog_{target_safe}_momentum_3d'] = momentum_3d.replace([np.inf, -np.inf], 0).fillna(0)
-        else:
-            feats_dict[f'exog_{target_safe}_momentum_3d'] = 0.0
-            
-        # 7-day momentum
+        # MOMENTUM FEATURES - only 7-day to prevent overfitting
         if len(s_shifted) >= 7:
             momentum_7d = s_shifted - s_shifted.shift(7)
             feats_dict[f'exog_{target_safe}_momentum_7d'] = momentum_7d.replace([np.inf, -np.inf], 0).fillna(0)
         else:
             feats_dict[f'exog_{target_safe}_momentum_7d'] = 0.0
         
-        # ACCELERATION FEATURES - rate of change in momentum
-        # 3-day acceleration (change in 3-day momentum)
-        if len(s_shifted) >= 6:
-            momentum_3d = s_shifted - s_shifted.shift(3)
-            acceleration_3d = momentum_3d.diff(1)
-            feats_dict[f'exog_{target_safe}_acceleration_3d'] = acceleration_3d.replace([np.inf, -np.inf], 0).fillna(0)
-        else:
-            feats_dict[f'exog_{target_safe}_acceleration_3d'] = 0.0
-            
-        # 7-day acceleration
+        # ACCELERATION FEATURES - only 7-day to prevent overfitting
         if len(s_shifted) >= 14:
             momentum_7d = s_shifted - s_shifted.shift(7)
             acceleration_7d = momentum_7d.diff(1)
@@ -117,24 +88,10 @@ def add_retail_lag_features(df: pd.DataFrame, targets: List[str], max_lag: int =
         else:
             feats_dict[f'exog_{target_safe}_acceleration_7d'] = 0.0
         
-        # TREND STRENGTH FEATURES
-        # Linear trend over 7 days (slope of linear regression)
+        # TREND STRENGTH FEATURES - simplified to prevent overfitting
+        # Simple trend: difference between recent and older values
         if len(s_shifted) >= 7:
-            def linear_trend_slope(series):
-                if len(series) < 2:
-                    return 0.0
-                x = np.arange(len(series))
-                y = series.values
-                valid_mask = ~np.isnan(y)
-                if np.sum(valid_mask) < 2:
-                    return 0.0
-                try:
-                    slope = np.polyfit(x[valid_mask], y[valid_mask], 1)[0]
-                    return slope if not np.isnan(slope) and not np.isinf(slope) else 0.0
-                except:
-                    return 0.0
-            
-            trend_7d = s_shifted.rolling(7, min_periods=1).apply(linear_trend_slope, raw=False)
+            trend_7d = s_shifted - s_shifted.shift(7)
             feats_dict[f'exog_{target_safe}_trend_7d'] = trend_7d.replace([np.inf, -np.inf], 0).fillna(0)
         else:
             feats_dict[f'exog_{target_safe}_trend_7d'] = 0.0
