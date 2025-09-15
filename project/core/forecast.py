@@ -88,8 +88,24 @@ def _rebuild_and_predict_neural_model(corrupted_model, model_name: str, X_seq: n
             raise ValueError(f"Unknown model type for rebuilding: {model_name}")
         
         # Copy scalers if they exist, otherwise create and fit default ones
+        # For hybrid models, check both the model itself and its ml_model component
+        scaler_X = None
+        scaler_y = None
+        
         if hasattr(corrupted_model, 'scaler_X') and corrupted_model.scaler_X is not None:
-            new_model.scaler_X = corrupted_model.scaler_X
+            scaler_X = corrupted_model.scaler_X
+        elif hasattr(corrupted_model, 'ml_model') and hasattr(corrupted_model.ml_model, 'scaler_X') and corrupted_model.ml_model.scaler_X is not None:
+            scaler_X = corrupted_model.ml_model.scaler_X
+            
+        if hasattr(corrupted_model, 'scaler_y') and corrupted_model.scaler_y is not None:
+            scaler_y = corrupted_model.scaler_y
+        elif hasattr(corrupted_model, 'ml_model') and hasattr(corrupted_model.ml_model, 'scaler_y') and corrupted_model.ml_model.scaler_y is not None:
+            scaler_y = corrupted_model.ml_model.scaler_y
+        
+        # Use the found scalers or create dummy ones
+        if scaler_X is not None:
+            new_model.scaler_X = scaler_X
+            logging.debug(f"[{target}] Using existing scaler_X for {model_name}")
         else:
             # Create and fit a default scaler with dummy data
             from sklearn.preprocessing import StandardScaler
@@ -97,9 +113,11 @@ def _rebuild_and_predict_neural_model(corrupted_model, model_name: str, X_seq: n
             # Fit with dummy data to avoid "not fitted" error
             dummy_X = np.random.randn(10, len(features))
             new_model.scaler_X.fit(dummy_X)
+            logging.debug(f"[{target}] Using dummy scaler_X for {model_name}")
             
-        if hasattr(corrupted_model, 'scaler_y') and corrupted_model.scaler_y is not None:
-            new_model.scaler_y = corrupted_model.scaler_y
+        if scaler_y is not None:
+            new_model.scaler_y = scaler_y
+            logging.debug(f"[{target}] Using existing scaler_y for {model_name}")
         else:
             # Create and fit a default scaler with dummy data
             from sklearn.preprocessing import StandardScaler
@@ -107,6 +125,7 @@ def _rebuild_and_predict_neural_model(corrupted_model, model_name: str, X_seq: n
             # Fit with dummy data to avoid "not fitted" error
             dummy_y = np.random.randn(10, 1)
             new_model.scaler_y.fit(dummy_y)
+            logging.debug(f"[{target}] Using dummy scaler_y for {model_name}")
             
         # Make prediction with the new model
         if "LSTM" in model_name.upper():
@@ -120,16 +139,19 @@ def _rebuild_and_predict_neural_model(corrupted_model, model_name: str, X_seq: n
                 logging.warning(f"[{target}] {model_name} input contains NaN or inf values, replacing with 0")
                 X_seq = np.nan_to_num(X_seq, nan=0.0, posinf=0.0, neginf=0.0)
             
-            # The rebuilt LSTM model expects 3D input, so we pass it directly
-            # But we need to make sure the model is properly built for 3D input
-            logging.debug(f"[{target}] {model_name} predicting with shape: {X_seq.shape}")
+            # Scale the input using the copied scaler
+            X_reshaped = X_seq.reshape(-1, X_seq.shape[-1])
+            X_scaled = new_model.scaler_X.transform(X_reshaped)
+            X_scaled = X_scaled.reshape(X_seq.shape)
             
-            # For the rebuilt model, we don't apply scaling since it's a fresh model
-            # The scalers are just dummy scalers for compatibility
-            pred = new_model.predict(X_seq, verbose=0)[0]
+            logging.debug(f"[{target}] {model_name} predicting with scaled shape: {X_scaled.shape}")
             
-            # Don't apply inverse scaling for rebuilt models since they're not trained
-            # Just return the raw prediction
+            # Make prediction with scaled input
+            pred_scaled = new_model.predict(X_scaled, verbose=0)
+            
+            # Inverse scale the output
+            pred = new_model.scaler_y.inverse_transform(pred_scaled.reshape(-1, 1))[0][0]
+            
         else:
             # For N-BEATS and TCN (custom classes) - they handle scaling internally
             pred = new_model.predict(X_seq)
