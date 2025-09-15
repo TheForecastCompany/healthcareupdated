@@ -253,7 +253,29 @@ def wrap_hybrid(train_X, test_X, y_train, y_test, features, target, residual_mod
         "base_preds": {"hybrid": preds},
     }
 
-    return ml_model, preds, metadata_out
+    # Create a proper hybrid model object with ml_model attribute
+    class HybridModel:
+        def __init__(self, ml_model, sarimax_model, metadata):
+            self.ml_model = ml_model
+            self.sarimax_model = sarimax_model
+            self.metadata = metadata
+            # Add scalers if they exist on the ml_model
+            if hasattr(ml_model, 'scaler_X'):
+                self.scaler_X = ml_model.scaler_X
+            if hasattr(ml_model, 'scaler_y'):
+                self.scaler_y = ml_model.scaler_y
+            
+        def predict(self, X):
+            """Predict method that delegates to the ml_model"""
+            if hasattr(self.ml_model, 'predict'):
+                return self.ml_model.predict(X)
+            else:
+                raise AttributeError("ml_model has no predict method")
+    
+    # Create the hybrid model object
+    hybrid_model = HybridModel(ml_model, hybrid_metadata.get("sarimax"), metadata_out)
+    
+    return hybrid_model, preds, metadata_out
 
 def wrap_meta(train_X, test_X, y_train, y_test, features, target, base_preds: dict):
     """

@@ -79,11 +79,26 @@ def save_model(target: str, best_model_name: str, best_model: Any, features: lis
 
         # --- Dict-based (hybrid) or sklearn/xgb/lightgbm ---
         else:
+            # Check if model has scalers and include them
+            scalers = {}
+            if hasattr(best_model, 'scaler_X'):
+                scalers['scaler_X'] = best_model.scaler_X
+            if hasattr(best_model, 'scaler_y'):
+                scalers['scaler_y'] = best_model.scaler_y
+            
+            # For wrapper classes, also check the underlying model
+            if hasattr(best_model, 'model') and best_model.model is not None:
+                if hasattr(best_model.model, 'scaler_X'):
+                    scalers['model_scaler_X'] = best_model.model.scaler_X
+                if hasattr(best_model.model, 'scaler_y'):
+                    scalers['model_scaler_y'] = best_model.model.scaler_y
+            
             payload = {
                 "target": target,
                 "model_name": best_model_name,
                 "model": best_model,
                 "features": features,
+                "scalers": scalers if scalers else None,
             }
             path = base_path + ".pkl"
             joblib.dump(payload, path)
@@ -139,6 +154,25 @@ def load_model(target: str) -> tuple[str, Any, list[str]]:
             except Exception as e2:
                 logging.error(f"[load_model] Failed to load Keras model: {e2}")
                 raise e2
+
+    # --- Restore scalers if they exist ---
+    if "scalers" in payload and payload["scalers"]:
+        scalers = payload["scalers"]
+        
+        # Restore scalers on the main model
+        if hasattr(model, 'scaler_X') and 'scaler_X' in scalers:
+            model.scaler_X = scalers['scaler_X']
+        if hasattr(model, 'scaler_y') and 'scaler_y' in scalers:
+            model.scaler_y = scalers['scaler_y']
+        
+        # Restore scalers on the underlying model (for wrapper classes)
+        if hasattr(model, 'model') and model.model is not None:
+            if hasattr(model.model, 'scaler_X') and 'model_scaler_X' in scalers:
+                model.model.scaler_X = scalers['model_scaler_X']
+            if hasattr(model.model, 'scaler_y') and 'model_scaler_y' in scalers:
+                model.model.scaler_y = scalers['model_scaler_y']
+        
+        logging.debug(f"[load_model] Restored scalers for {target}: {list(scalers.keys())}")
 
     # --- Meta-ensemble validation ---
     if isinstance(model, dict) and all(k in model for k in ["meta_model", "base_models", "base_features"]):

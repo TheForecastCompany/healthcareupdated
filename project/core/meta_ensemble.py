@@ -70,6 +70,33 @@ def run_meta_ensemble(oof_preds_by_model: dict[str, pd.Series], oof_true: pd.Ser
     logging.debug(f"y shape: {y.shape}")
     logging.debug(f"X sample: {X[:5, :]}")
     logging.debug(f"y sample: {y[:5]}")
+    
+    # Store debugging info for later analysis
+    debug_info = {
+        "X_shape": X.shape,
+        "y_shape": y.shape,
+        "X_sample": X[:5, :].tolist(),
+        "y_sample": y[:5].tolist(),
+        "model_predictions": {},
+        "all_identical": False
+    }
+    
+    # Check if base model predictions are identical
+    for i, (name, preds) in enumerate(aligned_preds.items()):
+        unique_vals = preds.nunique()
+        debug_info["model_predictions"][name] = {
+            "unique_count": unique_vals,
+            "total_count": len(preds),
+            "sample_values": preds.unique()[:10].tolist()
+        }
+    
+    # Check if all models produce identical predictions
+    if X.shape[1] > 1:
+        first_col = X[:, 0]
+        all_identical = all(np.allclose(X[:, i], first_col) for i in range(1, X.shape[1]))
+        debug_info["all_identical"] = all_identical
+        if all_identical:
+            debug_info["identical_sample"] = first_col[:5].tolist()
 
     # ------------------ CHECK MINIMUM SAMPLES ------------------
     MIN_SAMPLES = 5
@@ -90,31 +117,65 @@ def run_meta_ensemble(oof_preds_by_model: dict[str, pd.Series], oof_true: pd.Ser
 
     # ------------------ TRAIN META-MODEL ------------------
     try:
-        # Add regularization and limit depth/iterations to curb overfitting
-        meta_model = HistGradientBoostingRegressor(
-            random_state=42,
-            max_depth=2,  # Reduced depth
-            max_iter=100,  # Reduced iterations
-            learning_rate=0.01,  # Lower learning rate
-            l2_regularization=1.0,  # Increased regularization
-            early_stopping=True,
-            validation_fraction=0.2,  # More validation data
-            n_iter_no_change=10  # Early stopping patience
-        )
+        # Use simple LinearRegression as meta-model to prevent overfitting
+        from sklearn.linear_model import LinearRegression
+        meta_model = LinearRegression()
+        
+        # Add debugging for meta-model training
+        logging.error(f"Meta-model training data shape: X={X.shape}, y={y.shape}")
+        logging.error(f"Meta-model X sample: {X[:3, :]}")
+        logging.error(f"Meta-model y sample: {y[:3]}")
+        logging.error(f"Meta-model X stats: min={X.min():.3f}, max={X.max():.3f}, mean={X.mean():.3f}")
+        logging.error(f"Meta-model y stats: min={y.min():.3f}, max={y.max():.3f}, mean={y.mean():.3f}")
+        
         meta_model.fit(X, y)
-        meta_preds = pd.Series(meta_model.predict(X), index=all_idx, name="meta_pred")
-        logging.debug(f"Meta-model predictions shape: {meta_preds.shape}")
-        logging.debug(f"Meta-model predictions sample: {meta_preds.head()}")
+        
+        # Check for overfitting
+        train_pred = meta_model.predict(X)
+        train_r2 = 1 - np.sum((y - train_pred) ** 2) / np.sum((y - np.mean(y)) ** 2)
+        logging.error(f"Meta-model training R²: {train_r2:.4f}")
+        
+        # Check if meta-model is producing identical predictions
+        unique_preds = len(np.unique(train_pred))
+        logging.error(f"Meta-model unique predictions: {unique_preds} out of {len(train_pred)}")
+        
+        # LinearRegression should produce diverse predictions
+        meta_preds = pd.Series(train_pred, index=all_idx, name="meta_pred")
+        
+        logging.error(f"Meta-model predictions shape: {meta_preds.shape}")
+        logging.error(f"Meta-model predictions sample: {meta_preds.head()}")
+        
     except Exception as e:
         logging.error(f"Meta-model training failed: {e}")
         mean_value = np.nanmean(y) if np.isfinite(np.nanmean(y)) else 0.0
         meta_preds = pd.Series(np.full(len(y), mean_value), index=all_idx, name="meta_pred")
         meta_model = None
-        logging.debug(f"Fallback meta_preds sample: {meta_preds.head()}")
+        logging.error(f"Fallback meta_preds sample: {meta_preds.head()}")
 
     # ------------------ EVALUATE ------------------
     metrics = evaluate_model(y, meta_preds.values)
     logging.debug(f"Meta-ensemble metrics: {metrics}")
+
+    # ------------------ DEBUGGING SUMMARY ------------------
+    logging.error("=" * 80)
+    logging.error("META-ENSEMBLE DEBUGGING SUMMARY")
+    logging.error("=" * 80)
+    logging.error(f"Input shape: {debug_info['X_shape']}")
+    logging.error(f"Target shape: {debug_info['y_shape']}")
+    logging.error(f"All base model predictions identical: {debug_info['all_identical']}")
+    
+    if debug_info['all_identical']:
+        logging.error(f"WARNING: All models producing identical predictions!")
+        logging.error(f"Sample identical values: {debug_info.get('identical_sample', 'N/A')}")
+    
+    logging.error("Base model prediction analysis:")
+    for model_name, info in debug_info['model_predictions'].items():
+        logging.error(f"  {model_name}: {info['unique_count']} unique values out of {info['total_count']}")
+        if info['unique_count'] < 10:
+            logging.error(f"    Sample values: {info['sample_values']}")
+    
+    logging.error(f"Meta-ensemble final metrics: {metrics}")
+    logging.error("=" * 80)
 
     # ------------------ RETURN INCLUDING BASE PREDS ------------------
     return metrics, meta_preds, meta_model, all_idx, aligned_preds

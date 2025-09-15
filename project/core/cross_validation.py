@@ -83,32 +83,50 @@ def time_series_cv_predict(
     oof_pred_series, oof_true_series = [], []
     split_indices = []
 
-    # --- Precompute features globally ---
-    try:
-        if not use_full_df:
-            full_X = df[features].copy()
-            full_X = full_X.reindex(df.index)
-
-            # Impute missing values
-            imputer = SimpleImputer(strategy="mean")
-            full_X = pd.DataFrame(
-                imputer.fit_transform(full_X),
-                columns=full_X.columns,
-                index=full_X.index
-            )
-        else:
-            full_X = df[features].copy()
-        logging.debug(f"[CV] full_X prepared: shape={full_X.shape}")
-    except Exception as e:
-        logging.error(f"[CV] Feature preprocessing failed: {e}", exc_info=True)
-        raise
-
     y_all = df[target]
 
     # --- CV loop ---
     for fold, (train_idx, test_idx) in enumerate(tscv.split(df)):
         split_indices.append((train_idx, test_idx))
-        train_X, test_X = full_X.iloc[train_idx], full_X.iloc[test_idx]
+        
+        # Use precomputed features (revert to original approach)
+        try:
+            train_df = df.iloc[train_idx]
+            test_df = df.iloc[test_idx]
+            
+            if not use_full_df:
+                # Use only the features that are available in the dataframe
+                available_features = [f for f in features if f in df.columns]
+                train_X = train_df[available_features].copy()
+                test_X = test_df[available_features].copy()
+                
+                # Impute missing values for this fold
+                imputer = SimpleImputer(strategy="mean")
+                train_X = pd.DataFrame(
+                    imputer.fit_transform(train_X),
+                    columns=train_X.columns,
+                    index=train_X.index
+                )
+                test_X = pd.DataFrame(
+                    imputer.transform(test_X),
+                    columns=test_X.columns,
+                    index=test_X.index
+                )
+            else:
+                # Use all features for this fold
+                train_X = train_df[features].copy()
+                test_X = test_df[features].copy()
+                
+            logging.debug(f"[CV][Fold {fold+1}] Final features: train_X={train_X.shape}, test_X={test_X.shape}")
+            logging.debug(f"[CV][Fold {fold+1}] train_X sample values: {train_X.iloc[0].values[:5] if len(train_X) > 0 else 'empty'}")
+            logging.debug(f"[CV][Fold {fold+1}] test_X sample values: {test_X.iloc[0].values[:5] if len(test_X) > 0 else 'empty'}")
+            
+        except Exception as e:
+            logging.error(f"[CV][Fold {fold+1}] Feature generation failed: {e}", exc_info=True)
+            # Fallback to basic features
+            train_X = train_df[features].copy() if features else train_df.select_dtypes(include=[np.number])
+            test_X = test_df[features].copy() if features else test_df.select_dtypes(include=[np.number])
+        
         y_train, y_test = y_all.iloc[train_idx], y_all.iloc[test_idx]
 
         try:

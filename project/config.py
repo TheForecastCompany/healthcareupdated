@@ -25,7 +25,7 @@ DATE_COLUMN: str = os.getenv("DATE_COLUMN", "Date")
 TARGET_COLUMNS: list[str] = [
     c.strip() for c in os.getenv(
         "TARGET_COLUMNS",
-        "Total Encounters, Total Discharges, Total Admissions, Total Inpatient Admissions, Total OBV, Total LBBS, Pct LBBS, Pct LWTC, Med Boarding Minutes, Total ED Boarders, Med LOS (D/C), Med LOS (ADM), Med LOS (OBV), Med LOS- ALL"
+        "Total Encounters, Total Discharges"
     ).split(",") if c.strip()  # Filter out empty strings
 ]
 
@@ -42,8 +42,8 @@ FEATURE_COUNT: int = 100  # Expected number of features from reduced feature set
 # Directory for saving per-target models
 MODEL_DIR: str = os.getenv("MODEL_DIR", "models/")
 
-# Number of days ahead to forecast (equivalent to ~4 weeks for daily data)
-FORECAST_WEEKS: int = 28
+# Number of days ahead to forecast (equivalent to ~1 weeks for daily data)
+FORECAST_WEEKS: int = 7
 
 # Force meta-ensemble models as final output (disable single model selection)
 FORCE_META_ENSEMBLE: bool = True

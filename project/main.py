@@ -11,6 +11,7 @@ import pandas as pd
 import numpy as np
 from sklearn.impute import SimpleImputer
 import logging
+import random
 from tensorflow.keras.models import Model as KerasModel
 
 # Explicitly disable GPU in TensorFlow
@@ -161,6 +162,11 @@ def _train_for_target(
             # --- Meta-Ensemble ---
             if name == "Meta-Ensemble":
                 try:
+                    # Set meta-ensemble specific seed
+                    meta_seed = hash("Meta-Ensemble" + target) % 10000
+                    np.random.seed(meta_seed)
+                    random.seed(meta_seed)
+                    
                     base_preds = {mname: mpreds[1] for mname, mpreds in oof_by_model.items() if mname != "Meta-Ensemble"}
                     if not base_preds:
                         raise RuntimeError(f"[{target}] No base model predictions available for Meta-Ensemble")
@@ -178,6 +184,11 @@ def _train_for_target(
 
             # --- Standard CV models ---
             else:
+                # Set model-specific random seed to ensure different training
+                model_seed = hash(name + target) % 10000
+                np.random.seed(model_seed)
+                random.seed(model_seed)
+                
                 model_input = pd.concat(
                     [X_full, df_numeric[other_targets + [target]]] if other_targets else [X_full, df_numeric[[target]]],
                     axis=1
