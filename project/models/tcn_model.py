@@ -354,8 +354,9 @@ def run_tcn(
         
         model.fit(Xs_train, ys_train)
         
-        # Store feature information on the model for prediction
+        # Store feature information and scalers on the model for prediction
         model.feature_names = available_features
+        model.scaler_X = scaler_X
         model.scaler_y = scaler_y
     except Exception as e:
         logging.error(f"TCN training failed for {target}: {e}")

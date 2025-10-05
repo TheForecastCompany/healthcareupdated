@@ -122,6 +122,8 @@ def wrap_lstm(train_X, test_X, y_train, y_test, features, target):
     # Ensure predictions match test size and safe values
     preds = safe_preds(preds[-len(test_X):], y_test)
 
+    # The LSTM model now stores scalers directly, no need for additional wrapper
+
     # Update metadata
     metadata_out = {
         "type": "lstm",

@@ -117,9 +117,13 @@ def run_meta_ensemble(oof_preds_by_model: dict[str, pd.Series], oof_true: pd.Ser
 
     # ------------------ TRAIN META-MODEL ------------------
     try:
-        # Use simple LinearRegression as meta-model to prevent overfitting
-        from sklearn.linear_model import LinearRegression
-        meta_model = LinearRegression()
+        # Use HistGradientBoostingRegressor as meta-model for better robustness
+        meta_model = HistGradientBoostingRegressor(
+            max_iter=100,
+            learning_rate=0.1,
+            max_depth=3,
+            random_state=42
+        )
         
         # Add debugging for meta-model training
         logging.error(f"Meta-model training data shape: X={X.shape}, y={y.shape}")
@@ -139,7 +143,7 @@ def run_meta_ensemble(oof_preds_by_model: dict[str, pd.Series], oof_true: pd.Ser
         unique_preds = len(np.unique(train_pred))
         logging.error(f"Meta-model unique predictions: {unique_preds} out of {len(train_pred)}")
         
-        # LinearRegression should produce diverse predictions
+        # HistGradientBoostingRegressor should produce diverse predictions
         meta_preds = pd.Series(train_pred, index=all_idx, name="meta_pred")
         
         logging.error(f"Meta-model predictions shape: {meta_preds.shape}")

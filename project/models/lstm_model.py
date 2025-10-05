@@ -182,6 +182,13 @@ def run_lstm(
 
     preds = np.nan_to_num(preds, nan=float(y_train_raw.mean()))
     metadata["base_preds"]["lstm"] = pd.Series(preds, index=test_df.index)
+    
+    # CRITICAL FIX: Store scalers in the model for forecasting
+    if model is not None:
+        model.scaler_X = scaler_X
+        model.scaler_y = scaler_y
+        logging.debug(f"[{target}] Stored scalers in LSTM model for forecasting")
+    
     logging.info(f"[{target}] LSTM model trained and predictions ready.")
     logging.debug(
     f"[{target}] best_preds length={len(metadata['base_preds']['lstm'])}, "

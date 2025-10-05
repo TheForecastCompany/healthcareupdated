@@ -92,7 +92,8 @@ def _calendar_features(index: pd.DatetimeIndex, freq: str = FREQ) -> pd.DataFram
     out['exog_week'] = index.isocalendar().week.astype(int)
     out['exog_month'] = index.month
     out['exog_quarter'] = index.quarter
-    out['exog_year'] = index.year
+    # FIXED: Normalize year to prevent extreme scaling values
+    out['exog_year'] = index.year - 2020  # This will be 5 for 2025, much more reasonable
     return out
 
 def _build_target_lag_roll(df: pd.DataFrame, targets: List[str], max_lag: int = 8) -> pd.DataFrame:

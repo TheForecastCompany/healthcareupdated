@@ -18,7 +18,9 @@ def add_retail_calendar_features(df: pd.DataFrame, freq: str = "D") -> pd.DataFr
     out['exog_week'] = index.isocalendar().week.astype(int)
     out['exog_month'] = index.month
     out['exog_quarter'] = index.quarter
-    out['exog_year'] = index.year
+    # FIXED: Normalize year to prevent extreme scaling values
+    # Use year relative to a base year (e.g., 2020) to keep values reasonable
+    out['exog_year'] = index.year - 2020  # This will be 5 for 2025, much more reasonable
     out['exog_day_of_year'] = index.dayofyear
     
     # Basic seasonal features
