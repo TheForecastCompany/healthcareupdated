@@ -12,11 +12,19 @@ logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %
 
 
 def run_lightgbm(
-    train_df: pd.DataFrame,
-    test_df: pd.DataFrame,
+    train_X: pd.DataFrame,
+    test_X: pd.DataFrame,
+    y_train: pd.Series,
+    y_test: pd.Series,
     features: list[str],
-    target: str
+    target: str,
+    base_preds: dict | None = None
 ):
+    # Create DataFrames with target column for compatibility
+    train_df = train_X.copy()
+    train_df[target] = y_train
+    test_df = test_X.copy()
+    test_df[target] = y_test
     """
     Train a LightGBM model compatible with multiple features, 
     with error handling and feature alignment.

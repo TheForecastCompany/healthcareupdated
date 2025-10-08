@@ -220,15 +220,24 @@ class NBeatsModel:
 
 
 def run_nbeats(
-    train_df: pd.DataFrame,
-    test_df: pd.DataFrame,
+    train_X: pd.DataFrame,
+    test_X: pd.DataFrame,
+    y_train: pd.Series,
+    y_test: pd.Series,
     features: list[str],
-    target: str
+    target: str,
+    base_preds: dict | None = None
 ):
     """
     N-BEATS model with error handling and safe fallback predictions.
     Returns: (trained_model, predictions, metadata)
     """
+    # Create DataFrames with target column for compatibility
+    train_df = train_X.copy()
+    train_df[target] = y_train
+    test_df = test_X.copy()
+    test_df[target] = y_test
+    
     metadata = {"used_features": features, "note": "success", "base_preds": {}}
 
     # ----------------- VALIDATION -----------------
@@ -336,11 +345,19 @@ def run_nbeats(
 
     # ----------------- PREDICTION -----------------
     try:
-        preds_scaled = model.predict(Xs_test)
-        last_val = preds_scaled[-1] if len(preds_scaled) > 0 else float(y_train_raw.mean())
-        if len(preds_scaled) < len(test_df):
-            preds_scaled = np.pad(preds_scaled, (0, len(test_df) - len(preds_scaled)), constant_values=last_val)
-        preds = preds_scaled[:len(test_df)]
+        # NOTE: model.predict() already returns inverse-transformed predictions
+        preds_raw = model.predict(Xs_test)
+        last_val = preds_raw[-1] if len(preds_raw) > 0 else float(y_train_raw.mean())
+        if len(preds_raw) < len(test_df):
+            preds_raw = np.pad(preds_raw, (0, len(test_df) - len(preds_raw)), constant_values=last_val)
+        preds = np.array(preds_raw[:len(test_df)], dtype=float)
+
+        # Lightweight diagnostics
+        logging.debug(
+            f"[{target}] N-BEATS raw preds stats: n={len(preds)}, min={np.min(preds):.3f}, max={np.max(preds):.3f}, "
+            f"mean={np.mean(preds):.3f}, std={np.std(preds):.3f}"
+        )
+
     except Exception as e:
         logging.error(f"N-BEATS prediction failed for {target}: {e}")
         preds = np.full(len(test_df), float(y_train_raw.mean()))
@@ -348,6 +365,13 @@ def run_nbeats(
 
     preds = np.nan_to_num(preds, nan=float(y_train_raw.mean()))
     metadata["base_preds"]["nbeats"] = pd.Series(preds, index=test_df.index)
+    
+    # CRITICAL FIX: Store features in the model for forecasting
+    if model is not None:
+        model.used_features = features
+        model.metadata = metadata
+        logging.debug(f"[{target}] Stored features in N-BEATS model for forecasting")
+    
     logging.info(f"[{target}] N-BEATS model trained and predictions ready.")
     logging.debug(
         f"[{target}] best_preds length={len(metadata['base_preds']['nbeats'])}, "

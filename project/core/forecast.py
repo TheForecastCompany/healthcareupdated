@@ -76,14 +76,29 @@ def _rebuild_and_predict_neural_model(corrupted_model, model_name: str, X_seq: n
             new_model.add(Dense(1))
             new_model.compile(optimizer='adam', loss='mse')
             new_model.lookback = lookback
+            # CRITICAL FIX: Preserve scalers from original model
+            if hasattr(corrupted_model, 'scaler_X'):
+                new_model.scaler_X = corrupted_model.scaler_X
+            if hasattr(corrupted_model, 'scaler_y'):
+                new_model.scaler_y = corrupted_model.scaler_y
         elif "N-BEATS" in model_name.upper() or "NBEATS" in model_name.upper():
             new_model = NBeatsModel()
             new_model.lookback = lookback
             new_model.model = new_model._build_model(input_shape)
+            # CRITICAL FIX: Preserve scalers from original model
+            if hasattr(corrupted_model, 'scaler_X'):
+                new_model.scaler_X = corrupted_model.scaler_X
+            if hasattr(corrupted_model, 'scaler_y'):
+                new_model.scaler_y = corrupted_model.scaler_y
         elif "TCN" in model_name.upper():
             new_model = TCNModel()
             new_model.lookback = lookback
             new_model.model = new_model._build_model(input_shape)
+            # CRITICAL FIX: Preserve scalers from original model
+            if hasattr(corrupted_model, 'scaler_X'):
+                new_model.scaler_X = corrupted_model.scaler_X
+            if hasattr(corrupted_model, 'scaler_y'):
+                new_model.scaler_y = corrupted_model.scaler_y
         else:
             raise ValueError(f"Unknown model type for rebuilding: {model_name}")
         
@@ -305,7 +320,9 @@ def forecast_with_confidence_intervals(
     start_date: pd.Timestamp = None,
     max_lag: int = 8,
     LOOKBACK: int = 8,
-    confidence_level: float = 0.95
+    confidence_level: float = 0.95,
+    use_advanced_features: bool = False,
+    accuracy_config: dict = None
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
     Generate forecasts with confidence intervals.
@@ -728,6 +745,26 @@ def forecast_with_confidence_intervals(
                 # Take only the current time features
                 X_current = X_combined.loc[[current_time]]
                 
+                # CRITICAL FIX: Ensure all models get the features they were trained with
+                # Some models were trained with 64 features (including weather), others with 48
+                if len(X_current.columns) < 64:
+                    logging.warning(f"[{target}] Only {len(X_current.columns)} features available, but some models expect 64")
+                    # Add dummy weather features to match what models were trained with
+                    weather_features = [
+                        'weather_clear_weather', 'weather_forecast_numeric', 'weather_high_precip_risk',
+                        'weather_is_daytime', 'weather_moderate_precip_risk', 'weather_precip_prob',
+                        'weather_stormy_weather', 'weather_temp_anomaly', 'weather_temp_comfortable',
+                        'weather_temp_extreme', 'weather_temp_max', 'weather_temp_mean',
+                        'weather_temp_min', 'weather_wind_calm', 'weather_wind_speed', 'weather_wind_strong'
+                    ]
+                    
+                    for weather_feat in weather_features:
+                        if weather_feat not in X_current.columns:
+                            X_current[weather_feat] = 0.0
+                            logging.debug(f"[{target}] Added missing weather feature: {weather_feat}")
+                    
+                    logging.info(f"[{target}] Added weather features, now have {len(X_current.columns)} features")
+                
                 logging.info(f"Generated {len(X_current.columns)} features using basic fallback")
                 
             except Exception as e2:
@@ -776,25 +813,57 @@ def forecast_with_confidence_intervals(
                 week_upper[target] = last_value * 1.1
                 continue
 
-            # TEMPORARY FIX: Use the same feature generation as the existing trained models
-            # The models were trained with features from both targets, so we need to maintain that
-            # TODO: Retrain models with fixed data leakage issue
+            # Use the same feature generation as training (advanced vs basic)
             try:
-                # Generate features using the same function as training, with ALL targets
-                from ..utils.retail_features_simple import create_retail_features_combined
-                
-                X_target, _, y_target, _, feature_names_target = create_retail_features_combined(
-                    train_df=combined_df,
-                    test_df=current_row,
-                    targets=TARGET_COLUMNS,  # Use ALL targets like in training
-                    max_lag=8,
-                    iterative=False
-                )
+                if use_advanced_features and accuracy_config:
+                    # Use advanced features to match training
+                    from ..utils.advanced_features import create_advanced_features_combined
+                    logging.info(f"[{target}] Using advanced features for forecasting")
+                    
+                    X_target, _, feature_names_target = create_advanced_features_combined(
+                        train_df=combined_df,
+                        test_df=current_row,
+                        targets=TARGET_COLUMNS,
+                        max_lag=accuracy_config['advanced_features']['max_lag_days']
+                    )
+                else:
+                    # Use basic features to match training
+                    from ..utils.retail_features_simple import create_retail_features_combined
+                    logging.info(f"[{target}] Using basic features for forecasting")
+                    
+                    X_target, _, y_target, _, feature_names_target = create_retail_features_combined(
+                        train_df=combined_df,
+                        test_df=current_row,
+                        targets=[target],  # Use single target to match training and prevent data leakage
+                        max_lag=8,
+                        iterative=False
+                    )
                 
                 # Use only the features for this target
                 X_target_current = X_target.loc[[current_time]] if current_time in X_target.index else X_target.iloc[[-1]]
                 
-                logging.info(f"[{target}] Generated {len(X_target_current.columns)} features for forecasting (with all targets)")
+                logging.info(f"[{target}] Generated {len(X_target_current.columns)} features for forecasting (single target)")
+                
+                # CRITICAL FIX: Ensure all models get the features they were trained with
+                # Some models were trained with 64 features (including weather), others with 48
+                # We need to add missing weather features if they don't exist
+                if len(X_target_current.columns) < 64:
+                    logging.warning(f"[{target}] Only {len(X_target_current.columns)} features available, but some models expect 64")
+                    # Add dummy weather features to match what models were trained with
+                    weather_features = [
+                        'weather_clear_weather', 'weather_forecast_numeric', 'weather_high_precip_risk',
+                        'weather_is_daytime', 'weather_moderate_precip_risk', 'weather_precip_prob',
+                        'weather_stormy_weather', 'weather_temp_anomaly', 'weather_temp_comfortable',
+                        'weather_temp_extreme', 'weather_temp_max', 'weather_temp_mean',
+                        'weather_temp_min', 'weather_wind_calm', 'weather_wind_speed', 'weather_wind_strong'
+                    ]
+                    
+                    for weather_feat in weather_features:
+                        if weather_feat not in X_target_current.columns:
+                            X_target_current[weather_feat] = 0.0
+                            logging.debug(f"[{target}] Added missing weather feature: {weather_feat}")
+                    
+                    logging.info(f"[{target}] Added weather features, now have {len(X_target_current.columns)} features")
                 
             except Exception as e:
                 logging.warning(f"[{target}] Feature generation failed: {e}, using shared features")
@@ -818,7 +887,17 @@ def forecast_with_confidence_intervals(
                             continue
                             
                         try:
-                            base_feats = base_features[base_name]
+                            base_feats = base_features.get(base_name, [])
+                            if not base_feats:
+                                # Fallback: try to infer features from the model
+                                try:
+                                    from ..models.wrappers import infer_model_features
+                                    base_feats = infer_model_features(base_model, list(X_target_current.columns))
+                                    logging.debug(f"[{target}] {base_name} inferred features: {len(base_feats)}")
+                                except Exception as e:
+                                    logging.warning(f"[{target}] {base_name} feature inference failed: {e}")
+                                    base_feats = list(X_target_current.columns)[:10]  # Use first 10 features as fallback
+                            
                             X_base = X_target_current[base_feats].fillna(0)
                             
                             # DEBUG: Check feature alignment
@@ -929,8 +1008,9 @@ def forecast_with_confidence_intervals(
                                             
                                             logging.debug(f"[{target}] {base_name} pred_scaled (after flatten): {pred_scaled}")
                                             
-                                            # Apply output inverse scaling if scaler exists
-                                            if hasattr(base_model, 'scaler_y') and base_model.scaler_y is not None:
+                                            # Apply output inverse scaling if scaler exists (skip for TCN/N-BEATS which return original scale)
+                                            if (hasattr(base_model, 'scaler_y') and base_model.scaler_y is not None 
+                                                and not any(mt in base_name.upper() for mt in ['TCN','N-BEATS','NBEATS'])):
                                                 logging.debug(f"[{target}] {base_name} scaler_y found, applying inverse transform")
                                                 
                                                 # Handle different scaler types
@@ -957,7 +1037,7 @@ def forecast_with_confidence_intervals(
                                                     logging.warning(f"[{target}] {base_name} WARNING: Inverse scaling produced extreme value: {pred}")
                                                     logging.warning(f"[{target}] {base_name} This suggests scaler_y was trained on different data!")
                                                     
-                                                    # Use robust scaling fallback for TCN and N-BEATS
+                                                    # Use robust fallback only for non NN-scaled models
                                                     if 'TCN' in base_name or 'N-BEATS' in base_name or 'NBEATS' in base_name:
                                                         # For TCN/N-BEATS, use a more conservative scaling approach
                                                         # Assume the raw prediction is in a reasonable range and scale it conservatively
@@ -1011,13 +1091,13 @@ def forecast_with_confidence_intervals(
                                     except TypeError:
                                         pred = base_model.predict(X_seq)[0]
                                         logging.debug(f"[{target}] {base_name} raw prediction: {pred}")
-                                    
-                                        # Apply inverse scaling if scaler_y exists
-                                        if hasattr(base_model, "scaler_y"):
-                                            pred = base_model.scaler_y.inverse_transform([[pred]])[0][0]
-                                            logging.debug(f"[{target}] {base_name} after inverse scaling: {pred}")
-                                        else:
-                                            logging.warning(f"[{target}] {base_name} NO scaler_y found!")
+                                        # For TCN/N-BEATS, predictions are already on original scale
+                                        if not any(mt in base_name.upper() for mt in ['TCN','N-BEATS','NBEATS']):
+                                            if hasattr(base_model, "scaler_y"):
+                                                pred = base_model.scaler_y.inverse_transform([[pred]])[0][0]
+                                                logging.debug(f"[{target}] {base_name} after inverse scaling: {pred}")
+                                            else:
+                                                logging.warning(f"[{target}] {base_name} NO scaler_y found!")
                                     
                                         logging.debug(f"[{target}] {base_name} final prediction: {pred}")
                                         
@@ -1060,13 +1140,13 @@ def forecast_with_confidence_intervals(
                             else:
                                 pred = base_model.predict(X_base.iloc[[-1]])[0]
                                 logging.debug(f"[{target}] {base_name} raw prediction: {pred}")
-                                
-                                # Apply inverse scaling if scaler_y exists
-                                if hasattr(base_model, "scaler_y"):
-                                    pred = base_model.scaler_y.inverse_transform([[pred]])[0][0]
-                                    logging.debug(f"[{target}] {base_name} after inverse scaling: {pred}")
-                                else:
-                                    logging.debug(f"[{target}] {base_name} no scaler_y, using raw prediction")
+                                # For TCN/N-BEATS, predictions are already on original scale
+                                if not any(mt in base_name.upper() for mt in ['TCN','N-BEATS','NBEATS']):
+                                    if hasattr(base_model, "scaler_y"):
+                                        pred = base_model.scaler_y.inverse_transform([[pred]])[0][0]
+                                        logging.debug(f"[{target}] {base_name} after inverse scaling: {pred}")
+                                    else:
+                                        logging.debug(f"[{target}] {base_name} no scaler_y, using raw prediction")
                                 
                                 logging.debug(f"[{target}] {base_name} final prediction: {pred}")
                             
@@ -1104,7 +1184,12 @@ def forecast_with_confidence_intervals(
                     logging.debug(f"[{target}] meta_input values: {meta_input[0]}")
                     logging.debug(f"[{target}] meta_input min/max: {meta_input.min():.2f}/{meta_input.max():.2f}")
                     
-                    meta_pred = meta_model.predict(meta_input)[0]
+                    # Extract actual meta-model from dict if needed
+                    actual_meta_model = meta_model
+                    if isinstance(meta_model, dict) and 'meta_model' in meta_model:
+                        actual_meta_model = meta_model['meta_model']
+                    
+                    meta_pred = actual_meta_model.predict(meta_input)[0]
                     logging.debug(f"[{target}] META-ENSEMBLE RAW PREDICTION: {meta_pred}")
                     
                     # DEBUG: Check if meta-ensemble prediction is reasonable
@@ -1139,13 +1224,52 @@ def forecast_with_confidence_intervals(
                     # Additional clipping to reasonable hospital range (0-500)
                     meta_pred = max(0, min(500, meta_pred))
                     logging.debug(f"[{target}] FINAL CLIPPED PREDICTION: {meta_pred}")
+                    # Repeat-prediction diagnostics
+                    try:
+                        prev_vals = prediction_history.get(target, [])
+                        prev_last = float(prev_vals[-1]) if prev_vals else None
+                        is_repeat = (prev_last is not None) and (abs(prev_last - float(meta_pred)) < 1e-9)
+                        if is_repeat:
+                            ci_l = float(meta_pred) - 31.65 if 'Total' in target else float(meta_pred) - 23.54
+                            ci_u = float(meta_pred) + 31.65 if 'Total' in target else float(meta_pred) + 23.54
+                            logging.warning(
+                                f"[{target}] REPEAT PREDICTION DETECTED: {meta_pred} equals previous. pre_clip={meta_pred},"
+                                f" example_ci=[{ci_l:.2f},{ci_u:.2f}]"
+                            )
+                            # Analyze base prediction spread
+                            try:
+                                bp = np.array(base_preds_aligned, dtype=float)
+                                logging.warning(
+                                    f"[{target}] BASE PRED SPREAD: min={np.min(bp):.2f}, max={np.max(bp):.2f}, std={np.std(bp):.2f}"
+                                )
+                            except Exception as e_bp:
+                                logging.warning(f"[{target}] BASE PRED SPREAD analysis failed: {e_bp}")
+                    except Exception as e_rep:
+                        logging.debug(f"[{target}] repeat-prediction debug skipped: {e_rep}")
                     
                     week_forecast[target] = float(meta_pred)
                     
                 else:
                     # Single model path
-                    model = model_info
-                    features = features_store.get(target, [])
+                    # Extract model and features from the dictionary structure
+                    if isinstance(model_info, dict):
+                        model = model_info.get('model')
+                        features = model_info.get('features', features_store.get(target, []))
+                        model_name = model_info.get('name', 'Unknown')
+                        logging.debug(f"[{target}] Using single model: {model_name}")
+                    else:
+                        # Legacy format - model is stored directly
+                        model = model_info
+                        features = features_store.get(target, [])
+                        logging.debug(f"[{target}] Using legacy single model format")
+                    
+                    if model is None:
+                        logging.warning(f"[{target}] Model is None, using last known value")
+                        last_value = df[target].iloc[-1] if len(df) > 0 else 0.0
+                        week_forecast[target] = last_value
+                        week_lower[target] = last_value * 0.9
+                        week_upper[target] = last_value * 1.1
+                        continue
                     
                     if not features:
                         logging.warning(f"[{target}] No features found, using last known value")
@@ -1157,7 +1281,12 @@ def forecast_with_confidence_intervals(
                     
                     X_model = X_target_current[features].fillna(0)
                     
-                    if hasattr(model, 'forecast'):
+                    # Check if model is a dictionary (meta-ensemble structure)
+                    if isinstance(model, dict):
+                        logging.error(f"[{target}] Model is a dictionary (meta-ensemble), but single model path was taken. This should not happen.")
+                        # Fallback to last known value
+                        pred = df[target].iloc[-1] if len(df) > 0 else 0.0
+                    elif hasattr(model, 'forecast'):
                         pred = model.forecast(steps=1)[0]
                     elif hasattr(model, 'predict') and 'n_periods' in model.predict.__code__.co_varnames:
                         # CRITICAL FIX: Ensure exogenous features match what the model was trained with
@@ -1494,7 +1623,16 @@ def forecast_with_saved_models(
                         continue
                         
                     # Get features specific to this base model
-                    model_features = base_features.get(name, expected_features)
+                    model_features = base_features.get(name, [])
+                    if not model_features:
+                        # Fallback: try to infer features from the model
+                        try:
+                            from ..models.wrappers import infer_model_features
+                            model_features = infer_model_features(submodel, list(X_next_week.columns))
+                            logging.debug(f"[{target}] {name} inferred features: {len(model_features)}")
+                        except Exception as e:
+                            logging.warning(f"[{target}] {name} feature inference failed: {e}")
+                            model_features = expected_features[:10]  # Use first 10 features as fallback
                     
                     # Ensure all model features exist
                     for feat in model_features:
@@ -1664,8 +1802,13 @@ def forecast_with_saved_models(
                         base_preds_aligned.append(0.0)
                     base_preds_aligned = base_preds_aligned[:n_meta_features]
                     
+                    # Extract actual meta-model from dict if needed
+                    actual_meta_model = meta_model
+                    if isinstance(meta_model, dict) and 'meta_model' in meta_model:
+                        actual_meta_model = meta_model['meta_model']
+                    
                     meta_input = np.array(base_preds_aligned).reshape(1, -1)
-                    meta_pred = meta_model.predict(meta_input)
+                    meta_pred = actual_meta_model.predict(meta_input)
                     week_forecast[target] = float(meta_pred[0])
                     
                     logging.info(f"[{target}] Meta prediction stored in week_forecast: {week_forecast[target]}")

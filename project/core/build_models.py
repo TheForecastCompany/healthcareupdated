@@ -29,6 +29,11 @@ def build_best_models(
     import logging
     import numpy as np
     import pandas as pd
+    # Lightweight import to infer feature names from diverse model types
+    try:
+        from ..models.wrappers import infer_model_features
+    except Exception:
+        infer_model_features = None
 
     best_models: dict[str, dict] = {}
 
@@ -50,6 +55,11 @@ def build_best_models(
         for model_name in model_names:
             logging.debug(f"Evaluating model: {model_name}")
             model_obj = models_dict[model_name]
+
+            # Skip models that don't have a trained object
+            if model_obj is None:
+                logging.warning(f"Skipping {target} / {model_name}: model_obj is None")
+                continue
 
             try:
                 oof_entry = oof_predictions[target][model_name]
@@ -97,7 +107,49 @@ def build_best_models(
                 }
                 logging.debug(f"  New best model: {model_name} (corr={best_metric:.4f})")
 
-        if best_model_info is not None:
+        # Prefer meta-ensemble if available and valid - return FULL META STRUCTURE
+        if 'Meta-Ensemble' in models_dict and models_dict.get('Meta-Ensemble') is not None:
+            logging.info(f"Selecting Meta-Ensemble for {target} by preference when available")
+            meta_obj = models_dict['Meta-Ensemble']
+
+            # Assemble base models (exclude meta itself, skip None)
+            base_models = {mn: mo for mn, mo in models_dict.items() if mn != 'Meta-Ensemble' and mo is not None}
+
+            # Build base_features map best-effort
+            base_features = {}
+            for mn, mo in base_models.items():
+                feats = []
+                # ARIMA/SARIMAX
+                if hasattr(mo, 'exog_names') and getattr(mo, 'exog_names'):
+                    try:
+                        feats = list(getattr(mo, 'exog_names'))
+                    except Exception:
+                        feats = []
+                # sklearn/xgb/lgb models
+                elif hasattr(mo, 'feature_names_in_') and getattr(mo, 'feature_names_in_') is not None:
+                    try:
+                        feats = list(getattr(mo, 'feature_names_in_'))
+                    except Exception:
+                        feats = []
+                # last resort: use infer_model_features if available
+                elif infer_model_features is not None:
+                    try:
+                        feats = list(infer_model_features(mo, []))
+                    except Exception:
+                        feats = []
+                base_features[mn] = feats
+
+            best_models[target] = {
+                'name': 'Meta-Ensemble',
+                'meta_model': meta_obj,
+                'base_models': base_models,
+                'base_features': base_features,
+                # keep for compatibility
+                'features': [],
+                'model': None,
+                'base_preds': oof_predictions[target]['Meta-Ensemble'][2] if ('Meta-Ensemble' in oof_predictions.get(target, {})) else None
+            }
+        elif best_model_info is not None:
             best_models[target] = best_model_info
             logging.info(f"Selected best model for {target}: {best_model_info['name']} (corr={best_metric:.4f})")
         else:

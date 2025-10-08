@@ -24,15 +24,24 @@ logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %
 
 
 def run_lstm(
-    train_df: pd.DataFrame,
-    test_df: pd.DataFrame,
+    train_X: pd.DataFrame,
+    test_X: pd.DataFrame,
+    y_train: pd.Series,
+    y_test: pd.Series,
     features: list[str],
-    target: str
+    target: str,
+    base_preds: dict | None = None
 ):
     """
     Robust LSTM with error handling and safe fallback predictions.
     Returns: (trained_model, predictions, metadata)
     """
+    # Create DataFrames with target column for compatibility
+    train_df = train_X.copy()
+    train_df[target] = y_train
+    test_df = test_X.copy()
+    test_df[target] = y_test
+    
     metadata = {"used_features": features, "note": "success", "base_preds": {}}
 
     # ----------------- VALIDATION -----------------
@@ -183,11 +192,13 @@ def run_lstm(
     preds = np.nan_to_num(preds, nan=float(y_train_raw.mean()))
     metadata["base_preds"]["lstm"] = pd.Series(preds, index=test_df.index)
     
-    # CRITICAL FIX: Store scalers in the model for forecasting
+    # CRITICAL FIX: Store scalers and features in the model for forecasting
     if model is not None:
         model.scaler_X = scaler_X
         model.scaler_y = scaler_y
-        logging.debug(f"[{target}] Stored scalers in LSTM model for forecasting")
+        model.used_features = features
+        model.metadata = metadata
+        logging.debug(f"[{target}] Stored scalers and features in LSTM model for forecasting")
     
     logging.info(f"[{target}] LSTM model trained and predictions ready.")
     logging.debug(

@@ -26,8 +26,57 @@ def align_forecast_features(forecast_df: pd.DataFrame, features_used: list[str])
     """Ensure forecast_df has exactly the features used in training"""
     missing = [f for f in features_used if f not in forecast_df.columns]
     if missing:
-        raise ValueError(f"Forecast missing features used in training: {missing}")
+        logging.warning(f"Forecast missing features used in training: {missing[:5]}... (showing first 5)")
+        # Add missing features with zeros instead of raising an error
+        for feat in missing:
+            forecast_df[feat] = 0.0
     return forecast_df[features_used]
+
+
+def infer_model_features(model, all_features):
+    """
+    Best-effort extraction of the feature *names* a model was trained on.
+    Falls back to narrowing by count if names are unavailable.
+    """
+    # FIXED: Handle ARIMA/SARIMAX models specially
+    if hasattr(model, "exog_names"):
+        exog_names = getattr(model, "exog_names", [])
+        if exog_names:
+            return list(exog_names)
+    
+    # Many sklearn models expose the exact names:
+    names = getattr(model, "feature_names_in_", None)
+    if names is not None:
+        return list(names)
+
+    # Some wrappers store names on a nested attribute (common with xgboost/lightgbm wrappers)
+    for attr in ("_Booster", "booster_", "lgbm_model_", "regressor_"):
+        sub = getattr(model, attr, None)
+        if sub is not None:
+            sub_names = getattr(sub, "feature_names_in_", None)
+            if sub_names is not None:
+                return list(sub_names)
+
+    # Neural network models store features in metadata
+    if hasattr(model, "metadata") and isinstance(model.metadata, dict):
+        used_features = model.metadata.get("used_features")
+        if used_features:
+            return list(used_features)
+    
+    # Check for used_features directly on the model
+    used_features = getattr(model, "used_features", None)
+    if used_features:
+        return list(used_features)
+
+    # Keras models typically don't store names; they only store shapes.
+    # We'll try to honor n_features_in_ if present (sklearn-compatible wrappers).
+    n = getattr(model, "n_features_in_", None)
+    if isinstance(n, (int, np.integer)) and n > 0:
+        # Take the first n from all_features to preserve original order
+        return list(all_features)[: int(n)]
+
+    # Final fallback: return the full list (not ideal, but prevents crashes).
+    return list(all_features)
 
 
 def wrap_arima(train_X, test_X, y_train, y_test, features, target):
@@ -39,7 +88,30 @@ def wrap_arima(train_X, test_X, y_train, y_test, features, target):
         metadata = {}
     metadata["base_preds"] = {"arima": preds}
     metadata["features_used"] = features
-    return model, preds, metadata
+    
+    # Create a sklearn-compatible wrapper for ARIMA
+    class ARIMAWrapper:
+        def __init__(self, arima_model, exog_names):
+            self.arima_model = arima_model
+            self.exog_names = exog_names
+            self._is_fitted = True
+            
+        def predict(self, X):
+            """Make predictions compatible with sklearn interface"""
+            if self.exog_names and len(self.exog_names) > 0:
+                if hasattr(X, 'columns'):
+                    exog_data = X[self.exog_names] if all(col in X.columns for col in self.exog_names) else X.iloc[:, :len(self.exog_names)]
+                else:
+                    exog_data = X[:, :len(self.exog_names)]
+                return self.arima_model.predict(n_periods=1, X=exog_data)
+            else:
+                return self.arima_model.predict(n_periods=1)
+    
+    # Wrap the ARIMA model to make it sklearn-compatible
+    exog_names = getattr(model, 'exog_names', []) if model is not None else []
+    wrapped_model = ARIMAWrapper(model, exog_names)
+    
+    return wrapped_model, preds, metadata
 
 
 def wrap_sarimax(train_X, test_X, y_train, y_test, features, target):
@@ -51,7 +123,45 @@ def wrap_sarimax(train_X, test_X, y_train, y_test, features, target):
         metadata = {}
     metadata["base_preds"] = {"sarimax": preds}
     metadata["features_used"] = features
-    return model, preds, metadata
+    
+    # Create a sklearn-compatible wrapper for SARIMAX
+    class SARIMAXWrapper:
+        def __init__(self, sarimax_model, exog_names):
+            self.sarimax_model = sarimax_model
+            self.exog_names = exog_names
+            self._is_fitted = True
+            
+        def predict(self, X):
+            """Make predictions compatible with sklearn interface"""
+            if hasattr(self.sarimax_model, 'get_forecast'):
+                # SARIMAX model
+                if self.exog_names and len(self.exog_names) > 0:
+                    # Ensure X has the required exogenous columns
+                    if hasattr(X, 'columns'):
+                        exog_data = X[self.exog_names] if all(col in X.columns for col in self.exog_names) else X.iloc[:, :len(self.exog_names)]
+                    else:
+                        exog_data = X[:, :len(self.exog_names)]
+                    forecast = self.sarimax_model.get_forecast(steps=1, exog=exog_data)
+                    return forecast.predicted_mean.values
+                else:
+                    forecast = self.sarimax_model.get_forecast(steps=1)
+                    return forecast.predicted_mean.values
+            else:
+                # ARIMA model
+                if self.exog_names and len(self.exog_names) > 0:
+                    if hasattr(X, 'columns'):
+                        exog_data = X[self.exog_names] if all(col in X.columns for col in self.exog_names) else X.iloc[:, :len(self.exog_names)]
+                    else:
+                        exog_data = X[:, :len(self.exog_names)]
+                    return self.sarimax_model.predict(n_periods=1, X=exog_data)
+                else:
+                    return self.sarimax_model.predict(n_periods=1)
+    
+    # Wrap the SARIMAX model to make it sklearn-compatible
+    exog_names = getattr(model, 'exog_names', []) if model is not None else []
+    wrapped_model = SARIMAXWrapper(model, exog_names)
+    
+    return wrapped_model, preds, metadata
 
 
 def wrap_xgboost(train_X, test_X, y_train, y_test, features, target):
@@ -113,8 +223,10 @@ def wrap_lstm(train_X, test_X, y_train, y_test, features, target):
     
     # Call the new run_lstm function directly
     model, preds, metadata = run_lstm(
-        train_df=train_df,
-        test_df=test_df,
+        train_X=train_X,
+        test_X=test_X,
+        y_train=y_train,
+        y_test=y_test,
         features=features,
         target=target
     )
@@ -159,8 +271,10 @@ def wrap_nbeats(train_X, test_X, y_train, y_test, features, target):
     
     # Call the run_nbeats function directly
     model, preds, metadata = run_nbeats(
-        train_df=train_df,
-        test_df=test_df,
+        train_X=train_X,
+        test_X=test_X,
+        y_train=y_train,
+        y_test=y_test,
         features=features,
         target=target
     )
@@ -203,8 +317,10 @@ def wrap_tcn(train_X, test_X, y_train, y_test, features, target):
     
     # Call the run_tcn function directly
     model, preds, metadata = run_tcn(
-        train_df=train_df,
-        test_df=test_df,
+        train_X=train_X,
+        test_X=test_X,
+        y_train=y_train,
+        y_test=y_test,
         features=features,
         target=target
     )

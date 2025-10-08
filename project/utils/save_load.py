@@ -23,6 +23,14 @@ logging.basicConfig(level=logging.DEBUG, format="%(asctime)s - %(levelname)s - %
 def _ensure_dir(path: str):
     os.makedirs(path, exist_ok=True)
 
+def _sanitize_name(name: str) -> str:
+    # Keep it short and filesystem safe
+    safe = ''.join(c if c.isalnum() or c in ('-', '_') else '_' for c in name)
+    if len(safe) > 40:
+        safe = safe[:40]
+    return safe.strip('_') or 'model'
+
+
 def save_model(target: str, best_model_name: str, best_model: Any, features: list[str]) -> str:
     """Save model (Keras, sklearn, hybrid, or meta-ensemble) plus metadata."""
     import os, logging, joblib
@@ -32,7 +40,9 @@ def save_model(target: str, best_model_name: str, best_model: Any, features: lis
     if not os.path.exists(MODEL_DIR):
         os.makedirs(MODEL_DIR, exist_ok=True)
 
-    base_path = os.path.join(MODEL_DIR, f"{target}_best_model")
+    short_target = _sanitize_name(str(target))
+    short_name = _sanitize_name(str(best_model_name))
+    base_path = os.path.join(MODEL_DIR, f"{short_target}_best_model_{short_name}")
 
     try:
         # --- Keras ---
@@ -47,7 +57,7 @@ def save_model(target: str, best_model_name: str, best_model: Any, features: lis
             
             # Also save the model architecture and weights separately for robustness
             model_config = best_model.to_json()
-            weights_path = keras_path + "_weights.h5"
+            weights_path = keras_path + ".weights.h5"  # Fixed: must end with .weights.h5
             best_model.save_weights(weights_path)
             
             payload = {

@@ -6,6 +6,8 @@ from statsmodels.tsa.statespace.sarimax import SARIMAX
 from pmdarima import auto_arima
 from sklearn.impute import SimpleImputer
 import logging
+import signal
+import time
 
 from ..utils.seasonality import detect_seasonal_period
 from ._sarimax_cache import sarimax_params_cache
@@ -15,6 +17,26 @@ logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %
 
 # FIXED: Define exog_templates as a module-level dictionary
 exog_templates = {}
+
+class TimeoutError(Exception):
+    pass
+
+def timeout_handler(signum, frame):
+    raise TimeoutError("ARIMA training timed out")
+
+def run_with_timeout(func, timeout_seconds=60):
+    """Run a function with a timeout."""
+    old_handler = signal.signal(signal.SIGALRM, timeout_handler)
+    signal.alarm(timeout_seconds)
+    try:
+        result = func()
+        return result
+    except TimeoutError:
+        logging.warning(f"Function timed out after {timeout_seconds} seconds")
+        return None
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old_handler)
 
 def _safe_exog_for_sarimax(df: pd.DataFrame, features: list[str]) -> pd.DataFrame | None:
     """
@@ -118,24 +140,41 @@ def run_sarimax(train_df: pd.DataFrame, test_df: pd.DataFrame, features: list[st
         logging.debug(f"[{target}] Using cached params: order={order}, seasonal_order={seasonal_order}")
     else:
         try:
-            auto_model = auto_arima(
-                y_train,
-                X=exog_train,
-                seasonal=seasonal_flag,
-                m=m if seasonal_flag else 1,
-                max_p=4, max_q=4, max_d=3,
-                max_P=3, max_Q=3, max_D=2,
-                suppress_warnings=True,
-                stepwise=True,
-                error_action="ignore",
-            )
-            order = auto_model.order
-            seasonal_order = auto_model.seasonal_order if getattr(auto_model, "seasonal", False) else (0, 0, 0, 0)
-            sarimax_params_cache[target] = (order, seasonal_order)
-            logging.debug(f"[{target}] Auto-selected params: order={order}, seasonal_order={seasonal_order}")
+            def _run_auto_arima():
+                return auto_arima(
+                    y_train,
+                    X=exog_train,
+                    seasonal=seasonal_flag,
+                    m=m if seasonal_flag else 1,
+                    max_p=2, max_q=2, max_d=1,  # Reduced from 4,4,3
+                    max_P=1, max_Q=1, max_D=1,  # Reduced from 3,3,2
+                    suppress_warnings=True,
+                    stepwise=True,
+                    error_action="ignore",
+                    n_jobs=1,  # Single thread to avoid overhead
+                    maxiter=50,  # Limit iterations
+                )
+            
+            auto_model = run_with_timeout(_run_auto_arima, timeout_seconds=120)  # 2 minute timeout
+            if auto_model is None:
+                logging.warning(f"[{target}] ARIMA timed out, using better fallback parameters")
+                # Use more reasonable fallback parameters based on data characteristics
+                if len(y_train) > 30:
+                    order, seasonal_order = (2, 1, 1), (0, 1, 1, 7)  # More sophisticated fallback
+                else:
+                    order, seasonal_order = (1, 1, 1), (0, 0, 0, 0)  # Simpler for small data
+            else:
+                order = auto_model.order
+                seasonal_order = auto_model.seasonal_order if getattr(auto_model, "seasonal", False) else (0, 0, 0, 0)
+                sarimax_params_cache[target] = (order, seasonal_order)
+                logging.debug(f"[{target}] Auto-selected params: order={order}, seasonal_order={seasonal_order}")
         except Exception as e:
             logging.error(f"[{target}] auto_arima failed: {e}")
-            order, seasonal_order = (1, 0, 0), (0, 0, 0, 0)
+            # Use better fallback parameters
+            if len(y_train) > 30:
+                order, seasonal_order = (2, 1, 1), (0, 1, 1, 7)  # More sophisticated fallback
+            else:
+                order, seasonal_order = (1, 1, 1), (0, 0, 0, 0)  # Simpler for small data
 
     metadata = {"order": order, "seasonal_order": seasonal_order}
 
@@ -182,10 +221,20 @@ def run_sarimax(train_df: pd.DataFrame, test_df: pd.DataFrame, features: list[st
         preds = pd.Series(np.full(len(test_df), y_train.mean()), index=test_df.index)
         metadata["note"] = "forecast_failed"
 
-    preds = preds.clip(
-        lower=0,
-        upper=(train_df[target].max() * 1.5 if train_df[target].max() > 0 else 1.0)
-    )
+    # More reasonable clipping based on historical data
+    y_mean = y_train.mean()
+    y_std = y_train.std()
+    y_min = y_train.min()
+    y_max = y_train.max()
+    
+    # Clip to reasonable range: mean ± 3*std, but within [0, 2*max]
+    lower_bound = max(0, y_mean - 3 * y_std)
+    upper_bound = min(2 * y_max, y_mean + 3 * y_std)
+    
+    preds = preds.clip(lower=lower_bound, upper=upper_bound)
+    
+    # Log prediction statistics for debugging
+    logging.debug(f"[{target}] SARIMAX predictions - mean: {preds.mean():.2f}, std: {preds.std():.2f}, range: [{preds.min():.2f}, {preds.max():.2f}]")
 
     metadata["base_preds"] = preds.copy()
 
@@ -220,15 +269,26 @@ def run_arima(train_df: pd.DataFrame, test_df: pd.DataFrame, features: list[str]
 
     # Fit ARIMA (non-seasonal)
     try:
-        model = auto_arima(
-            train_df[target],
-            X=exog_train,
-            seasonal=False,
-            suppress_warnings=True,
-            stepwise=True,
-            error_action="ignore",
-            with_intercept=True,
-        )
+        def _run_arima():
+            return auto_arima(
+                train_df[target],
+                X=exog_train,
+                seasonal=False,
+                max_p=2, max_q=2, max_d=1,  # Reduced parameters
+                suppress_warnings=True,
+                stepwise=True,
+                error_action="ignore",
+                with_intercept=True,
+                n_jobs=1,  # Single thread
+                maxiter=50,  # Limit iterations
+            )
+        
+        model = run_with_timeout(_run_arima, timeout_seconds=120)  # 2 minute timeout
+        if model is None:
+            logging.warning(f"[{target}] ARIMA timed out, using fallback")
+            preds = pd.Series(np.full(len(test_df), train_df[target].mean()), index=test_df.index)
+            metadata = {"order": None, "seasonal_order": None, "note": "timeout"}
+            return None, preds, metadata
         
         # FIXED: Store exogenous column names on the model
         model.exog_names = list(exog_train.columns) if exog_train is not None else []
@@ -253,10 +313,20 @@ def run_arima(train_df: pd.DataFrame, test_df: pd.DataFrame, features: list[str]
         preds = pd.Series(np.full(len(test_df), train_df[target].mean()), index=test_df.index)
         metadata["note"] = "forecast_failed"
 
-    preds = preds.clip(
-        lower=0,
-        upper=(train_df[target].max() * 1.5 if train_df[target].max() > 0 else 1.0)
-    )
+    # More reasonable clipping based on historical data
+    y_mean = train_df[target].mean()
+    y_std = train_df[target].std()
+    y_min = train_df[target].min()
+    y_max = train_df[target].max()
+    
+    # Clip to reasonable range: mean ± 3*std, but within [0, 2*max]
+    lower_bound = max(0, y_mean - 3 * y_std)
+    upper_bound = min(2 * y_max, y_mean + 3 * y_std)
+    
+    preds = preds.clip(lower=lower_bound, upper=upper_bound)
+    
+    # Log prediction statistics for debugging
+    logging.debug(f"[{target}] ARIMA predictions - mean: {preds.mean():.2f}, std: {preds.std():.2f}, range: [{preds.min():.2f}, {preds.max():.2f}]")
 
     metadata["base_preds"] = preds.copy()
 

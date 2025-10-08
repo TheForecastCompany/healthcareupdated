@@ -113,9 +113,21 @@ def time_series_cv_predict(
                     index=test_X.index
                 )
             else:
-                # Use all features for this fold
-                train_X = train_df[features].copy()
-                test_X = test_df[features].copy()
+                # Check if all features exist in the dataframe
+                missing_features = [f for f in features if f not in df.columns]
+                if missing_features:
+                    logging.error(f"[CV][Fold {fold+1}] Missing features: {missing_features[:10]}...")
+                    # Use only available features
+                    available_features = [f for f in features if f in df.columns]
+                    if not available_features:
+                        logging.error(f"[CV][Fold {fold+1}] No features available, using numeric columns")
+                        available_features = df.select_dtypes(include=[np.number]).columns.tolist()
+                    train_X = train_df[available_features].copy()
+                    test_X = test_df[available_features].copy()
+                else:
+                    # Use all features for this fold
+                    train_X = train_df[features].copy()
+                    test_X = test_df[features].copy()
                 
             logging.debug(f"[CV][Fold {fold+1}] Final features: train_X={train_X.shape}, test_X={test_X.shape}")
             logging.debug(f"[CV][Fold {fold+1}] train_X sample values: {train_X.iloc[0].values[:5] if len(train_X) > 0 else 'empty'}")
@@ -130,7 +142,17 @@ def time_series_cv_predict(
         y_train, y_test = y_all.iloc[train_idx], y_all.iloc[test_idx]
 
         try:
-            model_obj, preds, metadata = model_fn(train_X, test_X, y_train, y_test, features, target)
+            # Handle ARIMA/SARIMAX models differently - they expect different parameters
+            if hasattr(model_fn, '__name__') and model_fn.__name__ in ['run_arima', 'run_sarimax']:
+                # ARIMA/SARIMAX expect: (train_df, test_df, features, target)
+                train_df = train_X.copy()
+                train_df[target] = y_train
+                test_df = test_X.copy()
+                test_df[target] = y_test
+                model_obj, preds, metadata = model_fn(train_df, test_df, features, target)
+            else:
+                # Other models expect: (train_X, test_X, y_train, y_test, features, target, base_preds)
+                model_obj, preds, metadata = model_fn(train_X, test_X, y_train, y_test, features, target, None)
 
             if preds is None or not np.all(np.isfinite(preds)):
                 logging.warning(f"[CV][Fold {fold+1}] preds invalid, replacing with mean")

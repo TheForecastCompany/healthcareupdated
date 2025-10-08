@@ -252,15 +252,24 @@ class TCNModel:
 
 
 def run_tcn(
-    train_df: pd.DataFrame,
-    test_df: pd.DataFrame,
+    train_X: pd.DataFrame,
+    test_X: pd.DataFrame,
+    y_train: pd.Series,
+    y_test: pd.Series,
     features: list[str],
-    target: str
+    target: str,
+    base_preds: dict | None = None
 ):
     """
     TCN model with error handling and safe fallback predictions.
     Returns: (trained_model, predictions, metadata)
     """
+    # Create DataFrames with target column for compatibility
+    train_df = train_X.copy()
+    train_df[target] = y_train
+    test_df = test_X.copy()
+    test_df[target] = y_test
+    
     metadata = {"used_features": features, "note": "success", "base_preds": {}}
 
     # ----------------- VALIDATION -----------------
@@ -306,15 +315,9 @@ def run_tcn(
         metadata["base_preds"]["tcn"] = pd.Series(np.full(len(test_df), mean_val), index=test_df.index)
         return None, np.full(len(test_df), mean_val), metadata
 
-    # ----------------- SCALING -----------------
-    scaler_X = StandardScaler()
-    scaler_y = StandardScaler()
-    X_train_scaled = scaler_X.fit_transform(X_train_raw)
-    y_train_scaled = scaler_y.fit_transform(y_train_raw.values.reshape(-1, 1))
-    X_test_scaled = scaler_X.transform(X_test_raw)
-
-    # ----------------- SEQUENCE CREATION -----------------
-    lookback = min(LOOKBACK, len(X_train_scaled))
+    # ----------------- SEQUENCE CREATION (use raw; model handles scaling internally) -----------------
+    # Reduce effective context to curb overfitting
+    lookback = min(12, len(X_train_raw))
 
     def to_sequences(X, y, lb=lookback):
         Xs, ys = [], []
@@ -323,15 +326,22 @@ def run_tcn(
             ys.append(y[i, 0])
         return np.array(Xs), np.array(ys)
 
-    Xs_train, ys_train = to_sequences(X_train_scaled, y_train_scaled)
+    Xs_train, ys_train = to_sequences(
+        X_train_raw.values.astype(float),
+        y_train_raw.values.reshape(-1, 1).astype(float)
+    )
 
     # Add small noise if constant series
     if np.std(ys_train) < 1e-8:
         logging.warning(f"{target}: adding small noise to constant target series to prevent NaNs")
         ys_train += np.random.normal(0, 1e-6, size=ys_train.shape)
 
-    combined_X = np.concatenate([X_train_scaled[-lookback:], X_test_scaled], axis=0)
-    combined_y = np.concatenate([y_train_scaled[-lookback:], np.zeros((len(X_test_scaled), 1))], axis=0)
+    combined_X = np.concatenate([
+        X_train_raw.values.astype(float)[-lookback:],
+        X_test_raw.values.astype(float)
+    ], axis=0)
+    # Dummy y to satisfy sequence builder
+    combined_y = np.zeros((len(combined_X), 1), dtype=float)
     Xs_test, _ = to_sequences(combined_X, combined_y)
 
     if Xs_train.size == 0 or Xs_test.size == 0:
@@ -343,21 +353,21 @@ def run_tcn(
 
     # ----------------- BUILD AND TRAIN TCN -----------------
     try:
+        # Reduce capacity and increase dropout to mitigate overfitting
         model = TCNModel(
             lookback=lookback,
             forecast_horizon=1,
-            num_filters=64,
+            num_filters=32,
             kernel_size=3,
-            num_blocks=3,
-            dropout_rate=0.2
+            num_blocks=2,
+            dropout_rate=0.35
         )
         
         model.fit(Xs_train, ys_train)
         
-        # Store feature information and scalers on the model for prediction
+        # Store feature information on the model for prediction
         model.feature_names = available_features
-        model.scaler_X = scaler_X
-        model.scaler_y = scaler_y
+        logging.debug(f"[{target}] TCN model trained with scalers already stored")
     except Exception as e:
         logging.error(f"TCN training failed for {target}: {e}")
         mean_val = float(y_train_raw.mean())
@@ -367,11 +377,19 @@ def run_tcn(
 
     # ----------------- PREDICTION -----------------
     try:
-        preds_scaled = model.predict(Xs_test)
-        last_val = preds_scaled[-1] if len(preds_scaled) > 0 else float(y_train_raw.mean())
-        if len(preds_scaled) < len(test_df):
-            preds_scaled = np.pad(preds_scaled, (0, len(test_df) - len(preds_scaled)), constant_values=last_val)
-        preds = preds_scaled[:len(test_df)]
+        # NOTE: model.predict() already returns inverse-transformed predictions
+        preds_raw = model.predict(Xs_test)
+        last_val = preds_raw[-1] if len(preds_raw) > 0 else float(y_train_raw.mean())
+        if len(preds_raw) < len(test_df):
+            preds_raw = np.pad(preds_raw, (0, len(test_df) - len(preds_raw)), constant_values=last_val)
+        preds = np.array(preds_raw[:len(test_df)], dtype=float)
+
+        # Lightweight diagnostics
+        logging.debug(
+            f"[{target}] TCN raw preds stats: n={len(preds)}, min={np.min(preds):.3f}, max={np.max(preds):.3f}, "
+            f"mean={np.mean(preds):.3f}, std={np.std(preds):.3f}"
+        )
+
     except Exception as e:
         logging.error(f"TCN prediction failed for {target}: {e}")
         preds = np.full(len(test_df), float(y_train_raw.mean()))
@@ -379,6 +397,13 @@ def run_tcn(
 
     preds = np.nan_to_num(preds, nan=float(y_train_raw.mean()))
     metadata["base_preds"]["tcn"] = pd.Series(preds, index=test_df.index)
+    
+    # CRITICAL FIX: Store features in the model for forecasting
+    if model is not None:
+        model.used_features = features
+        model.metadata = metadata
+        logging.debug(f"[{target}] Stored features in TCN model for forecasting")
+    
     logging.info(f"[{target}] TCN model trained and predictions ready.")
     logging.debug(
         f"[{target}] best_preds length={len(metadata['base_preds']['tcn'])}, "
