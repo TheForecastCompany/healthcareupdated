@@ -38,22 +38,19 @@ from .core.build_models import build_best_models
 # Model backends
 from .models.xgboost_model import run_xgboost
 from .models.lightgbm_model import run_lightgbm
-from .models.sarimax_model import run_sarimax, run_arima
+from .models.sarimax_model import run_arima
 from .models.lstm_model import run_lstm
 from .models.nbeats_model import run_nbeats
 from .models.tcn_model import run_tcn
-from .models.hybrid_model import run_hybrid_model
 
 from .models.wrappers import (
     wrap_arima,
-    wrap_sarimax,
     wrap_xgboost,
     wrap_lightgbm,
     wrap_lstm,
     wrap_nbeats,
     wrap_tcn,
     wrap_meta,
-    wrap_hybrid
 )
 
 
@@ -74,7 +71,6 @@ except Exception as e:
 
 MODEL_FUNCS = {
     "ARIMA": wrap_arima,
-    "SARIMAX": wrap_sarimax,
     "XGBoost": wrap_xgboost,
     "LightGBM": wrap_lightgbm,
     "LSTM": wrap_lstm,
@@ -544,9 +540,9 @@ def _train_for_target_enhanced(
             # --- Enhanced Standard CV models with hyperparameter optimization ---
             else:
                 try:
-                    # Use hyperparameter optimization if enabled and not ARIMA/SARIMAX
+                    # Use hyperparameter optimization if enabled and not ARIMA
                     if (accuracy_config['hyperparameter_optimization']['enable_optimization'] and 
-                        name not in ['ARIMA', 'SARIMAX']):
+                        name not in ['ARIMA']):
                         logging.info(f"[{target}] Optimizing hyperparameters for {name}")
                         
                         # Get optimized hyperparameters
@@ -1050,8 +1046,8 @@ if __name__ == "__main__":
                             continue
                             
                         # FIXED: Handle different model types properly
-                        if base_name.upper() in ["ARIMA", "SARIMAX"]:
-                            # For ARIMA/SARIMAX, use only exogenous features
+                        if base_name.upper() in ["ARIMA"]:
+                            # For ARIMA, use only exogenous features
                             exog_features = [f for f in feature_names 
                                            if f.startswith("exog_") or "holiday" in f.lower()]
                             base_feats_map[base_name] = exog_features
@@ -1101,7 +1097,7 @@ if __name__ == "__main__":
                         model_store[target] = best_model
                         
                         # FIXED: Handle different single model types
-                        if best_name.upper() in ["ARIMA", "SARIMAX"]:
+                        if best_name.upper() in ["ARIMA"]:
                             exog_features = [f for f in feature_names 
                                            if f.startswith("exog_") or "holiday" in f.lower()]
                             features_store[target] = exog_features

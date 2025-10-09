@@ -38,15 +38,13 @@ from .core.build_models import build_best_models
 # Model backends
 from .models.xgboost_model import run_xgboost
 from .models.lightgbm_model import run_lightgbm
-from .models.sarimax_model import run_sarimax, run_arima
+from .models.sarimax_model import run_arima
 from .models.lstm_model import run_lstm
 from .models.nbeats_model import run_nbeats
 from .models.tcn_model import run_tcn
-from .models.hybrid_model import run_hybrid_model
 
 from .models.wrappers import (
     wrap_arima,
-    wrap_sarimax,
     wrap_xgboost,
     wrap_lightgbm,
     wrap_lstm,
@@ -61,7 +59,6 @@ MODEL_FUNCS = {
     "XGBoost": run_xgboost,
     "LightGBM": run_lightgbm,
     "ARIMA": run_arima,
-    "SARIMAX": run_sarimax,
     "LSTM": run_lstm,
     "N-BEATS": run_nbeats,
     "TCN": run_tcn,
@@ -187,9 +184,9 @@ def _train_for_target_enhanced(
             # --- Enhanced Standard CV models with hyperparameter optimization ---
             else:
                 try:
-                    # Use hyperparameter optimization if enabled and not ARIMA/SARIMAX
+                    # Use hyperparameter optimization if enabled and not ARIMA
                     if (accuracy_config['hyperparameter_optimization']['enable_optimization'] and 
-                        name not in ['ARIMA', 'SARIMAX']):
+                        name not in ['ARIMA']):
                         logging.info(f"[{target}] Optimizing hyperparameters for {name}")
                         
                         # Get optimized hyperparameters

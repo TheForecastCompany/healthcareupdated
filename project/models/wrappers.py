@@ -2,13 +2,12 @@ import pandas as pd
 import numpy as np
 import logging
 
-from .sarimax_model import run_sarimax, run_arima
+from .sarimax_model import run_arima
 from .xgboost_model import run_xgboost
 from .lightgbm_model import run_lightgbm
 from .lstm_model import run_lstm
 from .nbeats_model import run_nbeats
 from .tcn_model import run_tcn
-from .hybrid_model import run_hybrid_model, safe_series
 from ..core.meta_ensemble import run_meta_ensemble   # <-- NEW IMPORT
 from ..config import LOOKBACK, LSTM_BATCH, LSTM_EPOCHS
 
@@ -38,7 +37,7 @@ def infer_model_features(model, all_features):
     Best-effort extraction of the feature *names* a model was trained on.
     Falls back to narrowing by count if names are unavailable.
     """
-    # FIXED: Handle ARIMA/SARIMAX models specially
+    # FIXED: Handle ARIMA models specially
     if hasattr(model, "exog_names"):
         exog_names = getattr(model, "exog_names", [])
         if exog_names:
@@ -114,54 +113,6 @@ def wrap_arima(train_X, test_X, y_train, y_test, features, target):
     return wrapped_model, preds, metadata
 
 
-def wrap_sarimax(train_X, test_X, y_train, y_test, features, target):
-    train_df = train_X.copy(); train_df[target] = y_train
-    test_df = test_X.copy(); test_df[target] = y_test
-    model, preds, metadata = run_sarimax(train_df, test_df, features, target)
-    preds = safe_preds(preds, y_test)
-    if metadata is None:
-        metadata = {}
-    metadata["base_preds"] = {"sarimax": preds}
-    metadata["features_used"] = features
-    
-    # Create a sklearn-compatible wrapper for SARIMAX
-    class SARIMAXWrapper:
-        def __init__(self, sarimax_model, exog_names):
-            self.sarimax_model = sarimax_model
-            self.exog_names = exog_names
-            self._is_fitted = True
-            
-        def predict(self, X):
-            """Make predictions compatible with sklearn interface"""
-            if hasattr(self.sarimax_model, 'get_forecast'):
-                # SARIMAX model
-                if self.exog_names and len(self.exog_names) > 0:
-                    # Ensure X has the required exogenous columns
-                    if hasattr(X, 'columns'):
-                        exog_data = X[self.exog_names] if all(col in X.columns for col in self.exog_names) else X.iloc[:, :len(self.exog_names)]
-                    else:
-                        exog_data = X[:, :len(self.exog_names)]
-                    forecast = self.sarimax_model.get_forecast(steps=1, exog=exog_data)
-                    return forecast.predicted_mean.values
-                else:
-                    forecast = self.sarimax_model.get_forecast(steps=1)
-                    return forecast.predicted_mean.values
-            else:
-                # ARIMA model
-                if self.exog_names and len(self.exog_names) > 0:
-                    if hasattr(X, 'columns'):
-                        exog_data = X[self.exog_names] if all(col in X.columns for col in self.exog_names) else X.iloc[:, :len(self.exog_names)]
-                    else:
-                        exog_data = X[:, :len(self.exog_names)]
-                    return self.sarimax_model.predict(n_periods=1, X=exog_data)
-                else:
-                    return self.sarimax_model.predict(n_periods=1)
-    
-    # Wrap the SARIMAX model to make it sklearn-compatible
-    exog_names = getattr(model, 'exog_names', []) if model is not None else []
-    wrapped_model = SARIMAXWrapper(model, exog_names)
-    
-    return wrapped_model, preds, metadata
 
 
 def wrap_xgboost(train_X, test_X, y_train, y_test, features, target):
@@ -338,62 +289,6 @@ def wrap_tcn(train_X, test_X, y_train, y_test, features, target):
     return model, preds, metadata_out
 
 
-def wrap_hybrid(train_X, test_X, y_train, y_test, features, target, residual_model="xgb"):
-    """
-    Wrapper for run_hybrid_model.
-    Ensures safe predictions, aligned metrics, and proper metadata formatting
-    for compatibility with select_best.
-    """
-    # --- Run hybrid ---
-    ml_model, preds, hybrid_metadata = run_hybrid_model(
-        train_df=pd.concat([train_X, pd.Series(y_train, index=train_X.index, name=target)], axis=1),
-        test_df=pd.concat([test_X, pd.Series(y_test, index=test_X.index, name=target)], axis=1),
-        features=features,
-        target=target,
-        residual_model=residual_model
-    )
-
-    # --- Ensure predictions are finite and aligned with y_test ---
-    preds = safe_series(preds, y_test.index)
-
-    # --- Extract metrics safely ---
-    metrics = hybrid_metadata.get("metrics", {})
-    # Ensure numeric fallback for missing metrics
-    for k in ["r2", "mae", "rmse", "corr", "mape"]:
-        metrics[k] = float(metrics.get(k, 0.0))
-
-    # --- Package metadata ---
-    metadata_out = {
-        "type": "hybrid",
-        "residual_model": residual_model,
-        "metrics": metrics,
-        "features_used": features,
-        "base_preds": {"hybrid": preds},
-    }
-
-    # Create a proper hybrid model object with ml_model attribute
-    class HybridModel:
-        def __init__(self, ml_model, sarimax_model, metadata):
-            self.ml_model = ml_model
-            self.sarimax_model = sarimax_model
-            self.metadata = metadata
-            # Add scalers if they exist on the ml_model
-            if hasattr(ml_model, 'scaler_X'):
-                self.scaler_X = ml_model.scaler_X
-            if hasattr(ml_model, 'scaler_y'):
-                self.scaler_y = ml_model.scaler_y
-            
-        def predict(self, X):
-            """Predict method that delegates to the ml_model"""
-            if hasattr(self.ml_model, 'predict'):
-                return self.ml_model.predict(X)
-            else:
-                raise AttributeError("ml_model has no predict method")
-    
-    # Create the hybrid model object
-    hybrid_model = HybridModel(ml_model, hybrid_metadata.get("sarimax"), metadata_out)
-    
-    return hybrid_model, preds, metadata_out
 
 def wrap_meta(train_X, test_X, y_train, y_test, features, target, base_preds: dict):
     """

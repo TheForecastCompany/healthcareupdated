@@ -30,7 +30,7 @@ logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %
 class TemporalBlock(tf.keras.layers.Layer):
     """Temporal Convolutional Network block with residual connections."""
     
-    def __init__(self, filters, kernel_size, dilation_rate, dropout_rate=0.2, **kwargs):
+    def __init__(self, filters, kernel_size, dilation_rate, dropout_rate=0.3, **kwargs):
         super(TemporalBlock, self).__init__(**kwargs)
         self.filters = filters
         self.kernel_size = kernel_size
@@ -93,10 +93,10 @@ class TCNModel:
     def __init__(self, 
                  lookback=LOOKBACK,
                  forecast_horizon=1,
-                 num_filters=512,
-                 kernel_size=3,
-                 num_blocks=20,
-                 dropout_rate=0.3):
+                 num_filters=64,
+                 kernel_size=2,
+                 num_blocks=3,
+                 dropout_rate=0.4):
         self.lookback = lookback
         self.forecast_horizon = forecast_horizon
         self.num_filters = num_filters
@@ -157,10 +157,10 @@ class TCNModel:
         # Global average pooling
         x = GlobalAveragePooling1D()(x)
         
-        # Dense layers for final prediction
-        x = Dense(128, activation='relu')(x)
-        x = Dropout(self.dropout_rate)(x)
+        # Dense layers for final prediction (reduced complexity)
         x = Dense(64, activation='relu')(x)
+        x = Dropout(self.dropout_rate)(x)
+        x = Dense(32, activation='relu')(x)
         x = Dropout(self.dropout_rate)(x)
         
         # Output layer
@@ -168,7 +168,7 @@ class TCNModel:
         
         model = Model(inputs=inputs, outputs=outputs)
         model.compile(
-            optimizer=tf.keras.optimizers.Adam(learning_rate=0.003, beta_1=0.9, beta_2=0.999),
+            optimizer=tf.keras.optimizers.Adam(learning_rate=0.001, beta_1=0.9, beta_2=0.999),
             loss='mse',
             metrics=['mae']
         )
@@ -201,19 +201,19 @@ class TCNModel:
             logging.error(f"Failed to build TCN model: {e}")
             raise ValueError(f"Invalid input shape for TCN: {X_scaled.shape}")
         
-        # Add early stopping and learning rate scheduling
+        # Add early stopping and learning rate scheduling (more conservative)
         early_stopping = tf.keras.callbacks.EarlyStopping(
             monitor='val_loss',
-            patience=20,
+            patience=15,
             restore_best_weights=True,
-            min_delta=0.001
+            min_delta=0.0005
         )
         
         lr_scheduler = tf.keras.callbacks.ReduceLROnPlateau(
             monitor='val_loss',
-            factor=0.5,
-            patience=8,
-            min_lr=0.0003
+            factor=0.7,
+            patience=6,
+            min_lr=0.0001
         )
         
         # Train the model
@@ -316,8 +316,8 @@ def run_tcn(
         return None, np.full(len(test_df), mean_val), metadata
 
     # ----------------- SEQUENCE CREATION (use raw; model handles scaling internally) -----------------
-    # Reduce effective context to curb overfitting
-    lookback = min(12, len(X_train_raw))
+    # Reduce effective context to curb overfitting (more conservative)
+    lookback = min(8, len(X_train_raw))
 
     def to_sequences(X, y, lb=lookback):
         Xs, ys = [], []
@@ -353,14 +353,14 @@ def run_tcn(
 
     # ----------------- BUILD AND TRAIN TCN -----------------
     try:
-        # Reduce capacity and increase dropout to mitigate overfitting
+        # Reduce capacity and increase dropout to mitigate overfitting (more conservative)
         model = TCNModel(
             lookback=lookback,
             forecast_horizon=1,
-            num_filters=32,
-            kernel_size=3,
+            num_filters=16,
+            kernel_size=2,
             num_blocks=2,
-            dropout_rate=0.35
+            dropout_rate=0.5
         )
         
         model.fit(Xs_train, ys_train)

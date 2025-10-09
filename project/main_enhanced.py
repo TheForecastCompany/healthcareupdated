@@ -38,22 +38,19 @@ from .core.build_models import build_best_models
 # Model backends
 from .models.xgboost_model import run_xgboost
 from .models.lightgbm_model import run_lightgbm
-from .models.sarimax_model import run_sarimax, run_arima
+from .models.sarimax_model import run_arima
 from .models.lstm_model import run_lstm
 from .models.nbeats_model import run_nbeats
 from .models.tcn_model import run_tcn
-from .models.hybrid_model import run_hybrid_model
 
 from .models.wrappers import (
     wrap_arima,
-    wrap_sarimax,
     wrap_xgboost,
     wrap_lightgbm,
     wrap_lstm,
     wrap_nbeats,
     wrap_tcn,
     wrap_meta,
-    wrap_hybrid
 )
 
 # Set up logging
@@ -62,7 +59,6 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 # Model function mappings with accuracy improvements
 MODEL_FUNCS = {
     "ARIMA": wrap_arima,
-    "SARIMAX": wrap_sarimax,
     "XGBoost": wrap_xgboost,
     "LightGBM": wrap_lightgbm,
     "LSTM": wrap_lstm,

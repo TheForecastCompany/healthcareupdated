@@ -119,7 +119,7 @@ def build_best_models(
             base_features = {}
             for mn, mo in base_models.items():
                 feats = []
-                # ARIMA/SARIMAX
+                # ARIMA
                 if hasattr(mo, 'exog_names') and getattr(mo, 'exog_names'):
                     try:
                         feats = list(getattr(mo, 'exog_names'))

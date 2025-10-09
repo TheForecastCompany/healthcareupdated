@@ -322,8 +322,8 @@ def get_optimized_hyperparameters(X_train: pd.DataFrame, y_train: pd.Series,
         return optimizer.optimize_random_forest(X_train, y_train, target)
     elif model_type.lower() == 'linear':
         return optimizer.optimize_linear_models(X_train, y_train, target)
-    elif model_type.lower() in ['arima', 'sarimax']:
-        # ARIMA/SARIMAX models don't have hyperparameters to optimize
+    elif model_type.lower() in ['arima']:
+        # ARIMA models don't have hyperparameters to optimize
         logging.info(f"[{target}] {model_type} models don't require hyperparameter optimization")
         return {}
     elif model_type.lower() in ['lstm', 'n-beats', 'nbeats', 'tcn']:

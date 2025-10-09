@@ -205,7 +205,7 @@ def predict(
     """
     Unified predict interface for single, hybrid, and meta-ensemble models.
     - Fully compatible with iterative forecasting features (lags, rolling, exog).
-    - Ensures ARIMA/SARIMAX receive correct exog columns.
+    - Ensures ARIMA receives correct exog columns.
     - Handles LSTM input reshaping and scaler inversion.
     - Returns a flat numpy array of predictions.
     - Includes extensive debug logging, with optional iterative-step context.
@@ -271,20 +271,6 @@ def predict(
                     
                     logging.debug(f"[predict]{step_info} ARIMA prediction: {pred_base}")
 
-                # ---- SARIMAX ----
-                elif name.upper() == "SARIMAX":
-                    exog = None
-                    if hasattr(submodel, "exog_names") and submodel.exog_names:
-                        for c in submodel.exog_names:
-                            if c not in x_base.columns:
-                                x_base[c] = 0.0
-                            else:
-                                x_base[c] = x_base[c].fillna(0.0)
-                        exog = x_base[submodel.exog_names].values
-                        logging.debug(f"[predict]{step_info} SARIMAX exog columns: {submodel.exog_names}, shape: {exog.shape}")
-                        logging.debug(f"[predict]{step_info} SARIMAX exog sample:\n{exog[-5:]}")
-                    pred_base = submodel.get_forecast(steps=1, exog=exog).predicted_mean.flatten()
-                    logging.debug(f"[predict]{step_info} SARIMAX prediction: {pred_base}")
 
                 # ---- N-BEATS and TCN handling ----
                 elif name.upper() in ["N-BEATS", "NBEATS", "TCN"]:

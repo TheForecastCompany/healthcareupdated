@@ -142,9 +142,9 @@ def time_series_cv_predict(
         y_train, y_test = y_all.iloc[train_idx], y_all.iloc[test_idx]
 
         try:
-            # Handle ARIMA/SARIMAX models differently - they expect different parameters
-            if hasattr(model_fn, '__name__') and model_fn.__name__ in ['run_arima', 'run_sarimax']:
-                # ARIMA/SARIMAX expect: (train_df, test_df, features, target)
+            # Handle ARIMA models differently - they expect different parameters
+            if hasattr(model_fn, '__name__') and model_fn.__name__ in ['run_arima']:
+                # ARIMA expects: (train_df, test_df, features, target)
                 train_df = train_X.copy()
                 train_df[target] = y_train
                 test_df = test_X.copy()

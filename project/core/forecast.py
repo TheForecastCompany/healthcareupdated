@@ -918,7 +918,7 @@ def forecast_with_confidence_intervals(
                                 sig = inspect.signature(base_model.predict)
                                 logging.debug(f"[{target}] {base_name} predict signature: {sig}")
                             
-                            if base_name.upper() in ["ARIMA", "SARIMAX"]:
+                            if base_name.upper() in ["ARIMA"]:
                                 pred = base_model.predict(n_periods=1, X=X_base.iloc[[-1]] if hasattr(base_model, 'exog_names') and base_model.exog_names else None)[0]
                             elif base_name.upper() in ["LSTM", "N-BEATS", "NBEATS", "TCN", "HYBRID-LSTM", "HYBRID-N-BEATS", "HYBRID-NBEATS", "HYBRID-TCN"]:
                                 # For neural networks, check for corruption immediately and rebuild if needed
@@ -1734,40 +1734,6 @@ def forecast_with_saved_models(
                             
                             logging.debug(f"[{target}] ARIMA '{name}' final prediction: {pred_base}")
 
-                        # SARIMAX
-                        elif name.upper() == "SARIMAX":
-                            exog_names = getattr(submodel, "exog_names", [])
-                            if exog_names:
-                                # Ensure exog columns exist
-                                for col in exog_names:
-                                    if col not in X_base.columns:
-                                        X_base[col] = 0.0
-                                exog_pred = X_base[exog_names].fillna(0.0).to_numpy()
-                                logging.debug(f"[{target}] SARIMAX exog shape: {exog_pred.shape}")
-                            else:
-                                exog_pred = None
-                                logging.debug(f"[{target}] SARIMAX has no exogenous features.")
-
-                            pred_base = submodel.get_forecast(steps=1, exog=exog_pred).predicted_mean
-                            pred_base = np.array(pred_base).flatten()
-                            
-                            # DEBUG: Check SARIMAX prediction reasonableness
-                            logging.debug(f"[{target}] SARIMAX '{name}' raw prediction: {pred_base}")
-                            
-                            # CRITICAL FIX: Apply same clipping as during training
-                            if len(pred_base) > 0:
-                                # Get training data range for clipping
-                                training_max = df[target].max() if target in df.columns else 200.0
-                                upper_bound = training_max * 1.5 if training_max > 0 else 200.0
-                                
-                                # Clip to reasonable range
-                                pred_base_clipped = np.clip(pred_base, 0, upper_bound)
-                                
-                                if not np.array_equal(pred_base, pred_base_clipped):
-                                    logging.warning(f"[{target}] SARIMAX '{name}' prediction clipped: {pred_base[0]:.2f} -> {pred_base_clipped[0]:.2f}")
-                                    pred_base = pred_base_clipped
-                            
-                            logging.debug(f"[{target}] SARIMAX '{name}' final prediction: {pred_base}")
 
                         # Other regressors
                         else:
